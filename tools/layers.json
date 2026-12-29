@@ -64,6 +64,7 @@
     "horizon-mcp": "platform",
     "horizon-mod-api-gen": "engine",
     "horizon-mod-deps": "platform",
+    "horizon-fabric-mods": "platform",
     "horizon-modrinth": "platform",
     "horizon-optifine": "platform",
     "horizon-pack-formats": "platform",
