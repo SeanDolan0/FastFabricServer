@@ -1,0 +1,28 @@
+//! Pure-Rust Fabric runtime manifest, verified artifact cache, line-delimited JSON IPC
+//! client, and sidecar JVM process host.
+//!
+//! Designed for the `platform` layer (`docs/layers.md`) with `#![forbid(unsafe_code)]` and
+//! no built-in external download addresses.
+
+#![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod host;
+pub mod ipc;
+pub mod manifest;
+
+pub use cache::{
+    CacheConfig, CacheError, RUNTIME_CACHE_REL, ensure_runtime, runtime_cache_dir, sha256_file,
+};
+pub use host::{FabricHost, HostConfig, HostError, LaunchCommand, build_launch_args};
+pub use ipc::{
+    BootParams, BootResult, BridgeEvent, CallTestHookParams, CallTestHookResult,
+    DEFAULT_LOG_RING_CAPACITY, ERR_BOOT_FAILED, ERR_HOOK_FAILED, ERR_INVALID_REQUEST,
+    ERR_PROTOCOL_MISMATCH, ERR_UNKNOWN_METHOD, EntrypointEvent, EventCallback, FatalEvent,
+    IpcClient, IpcError, LoadedModInfo, LogEntry, LogEvent, PROTOCOL_VERSION, PingParams,
+    PingResult, ReadyEvent, RpcError, RpcRequest, RpcResponse, ShutdownParams, ShutdownResult,
+};
+pub use manifest::{
+    DEFAULT_MANIFEST, FABRIC_LOADER_VERSION, LOADER_JVM_FLAGS, MAIN_CLASS, MINECRAFT_VERSION,
+    ManifestError, REQUIRED_JAVA_VERSION, RUNTIME_JARS, RuntimeJar, RuntimeManifest,
+};

@@ -2836,6 +2836,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-fabric"
+version = "0.1.0"
+dependencies = [
+ "horizon-fabric-mods",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq",
+]
+
+[[package]]
 name = "horizon-fabric-mods"
 version = "0.1.0"
 dependencies = [
