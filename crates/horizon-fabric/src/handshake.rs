@@ -4,7 +4,7 @@
 //! Built strictly on [`crate::wire`] and [`crate::registry_store`] with zero network I/O
 //! and `#![forbid(unsafe_code)]`, so the dedicated server loop can drive it deterministically.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -396,7 +396,7 @@ pub struct FabricHandshakeState {
     is_fabric_client: bool,
     sync_complete: bool,
     reassembler: PayloadReassembler,
-    last_reassembled: Option<Vec<u8>>,
+    reassembled_queue: VecDeque<Vec<u8>>,
 }
 
 impl FabricHandshakeState {
@@ -411,7 +411,7 @@ impl FabricHandshakeState {
             is_fabric_client: false,
             sync_complete: false,
             reassembler: PayloadReassembler::new(max_reassembled),
-            last_reassembled: None,
+            reassembled_queue: VecDeque::new(),
         }
     }
 
@@ -439,9 +439,9 @@ impl FabricHandshakeState {
         self.sync_complete
     }
 
-    /// Take the most recently completed `fabric:split` reassembled payload, if any.
+    /// Pop the next completed `fabric:split` reassembled payload in FIFO order, if any.
     pub fn take_reassembled(&mut self) -> Option<Vec<u8>> {
-        self.last_reassembled.take()
+        self.reassembled_queue.pop_front()
     }
 
     /// Returns `true` when `FinishConfiguration` may be sent to the client.
@@ -556,7 +556,7 @@ impl FabricHandshakeState {
             }
             CHANNEL_FABRIC_SPLIT => {
                 if let Some(full) = self.reassembler.push_chunk(data)? {
-                    self.last_reassembled = Some(full);
+                    self.reassembled_queue.push_back(full);
                 }
                 Ok(Vec::new())
             }
@@ -875,5 +875,22 @@ mod tests {
             registrar.validate_s2c(PayloadPhase::Play, "mymod:echo", 17),
             Err(HandshakeError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn split_reassembled_queue_preserves_back_to_back_payloads_fifo() {
+        let mut hs = FabricHandshakeState::new(FabricHandshakeConfig::default());
+        hs.start().unwrap();
+        let first = b"first-split-body".to_vec();
+        let second = b"second-split-body".to_vec();
+        for chunk in split_payload(&first, 8).unwrap() {
+            hs.on_payload(CHANNEL_FABRIC_SPLIT, &chunk).unwrap();
+        }
+        for chunk in split_payload(&second, 8).unwrap() {
+            hs.on_payload(CHANNEL_FABRIC_SPLIT, &chunk).unwrap();
+        }
+        assert_eq!(hs.take_reassembled(), Some(first));
+        assert_eq!(hs.take_reassembled(), Some(second));
+        assert_eq!(hs.take_reassembled(), None);
     }
 }

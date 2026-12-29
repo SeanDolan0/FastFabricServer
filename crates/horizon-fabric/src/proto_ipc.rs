@@ -294,9 +294,9 @@ pub struct PingRequest {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct PingResponse {
-    #[prost(uint64, tag = "2")]
+    #[prost(uint64, tag = "1")]
     pub seq: u64,
-    #[prost(uint64, tag = "3")]
+    #[prost(uint64, tag = "2")]
     pub uptime_ms: u64,
 }
 
