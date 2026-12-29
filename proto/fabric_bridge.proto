@@ -92,8 +92,8 @@ message PingRequest {
 }
 
 message PingResponse {
-  uint64 seq = 2;
-  uint64 uptime_ms = 3;
+  uint64 seq = 1;
+  uint64 uptime_ms = 2;
 }
 
 message CallTestHookRequest {
