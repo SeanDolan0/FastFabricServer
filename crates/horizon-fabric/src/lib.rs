@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod handshake;
 pub mod host;
 pub mod ipc;
 pub mod manifest;
