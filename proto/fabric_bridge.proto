@@ -1,0 +1,195 @@
+syntax = "proto3";
+
+package fastfabric.bridge.v1;
+
+// Top-level binary IPC envelope framed with a 4-byte big-endian length prefix.
+message Envelope {
+  uint64 id = 1;
+  oneof body {
+    Request request = 2;
+    Response response = 3;
+    Event event = 4;
+  }
+}
+
+message Error {
+  string code = 1;
+  string message = 2;
+  string detail_json = 3;
+}
+
+message Request {
+  oneof payload {
+    BootRequest boot = 1;
+    PingRequest ping = 2;
+    CallTestHookRequest call_test_hook = 3;
+    ShutdownRequest shutdown = 4;
+    CommandExecuteRequest command_execute = 5;
+    RegistryQueryRequest registry_query = 6;
+    PayloadFrame payload_frame = 7;
+  }
+}
+
+message Response {
+  bool ok = 1;
+  Error error = 2;
+  oneof payload {
+    BootResponse boot = 3;
+    PingResponse ping = 4;
+    CallTestHookResponse call_test_hook = 5;
+    ShutdownResponse shutdown = 6;
+    CommandExecuteResponse command_execute = 7;
+    RegistryQueryResponse registry_query = 8;
+    PayloadFrame payload_frame = 9;
+  }
+}
+
+message Event {
+  oneof payload {
+    ReadyEvent ready = 1;
+    LogEvent log = 2;
+    ModLoadedEvent mod_loaded = 3;
+    EntrypointEvent entrypoint = 4;
+    FatalEvent fatal = 5;
+    PlayerEvent player = 6;
+    PayloadFrame payload_frame = 7;
+  }
+}
+
+// --- M0 lifecycle & diagnostics ---
+
+message ReadyEvent {
+  uint32 protocol = 1;
+  string java_version = 2;
+  string loader_version = 3;
+}
+
+message BootRequest {
+  string mc_version = 1;
+  uint32 java_version = 2;
+  string mods_dir = 3;
+  string bridge_jar = 4;
+  string game_dir = 5;
+  string side = 6;
+  string runtime_mapping_namespace = 7;
+}
+
+message LoadedMod {
+  string id = 1;
+  string version = 2;
+  uint32 nested_count = 3;
+}
+
+message BootResponse {
+  string loader_version = 1;
+  string mc_version = 2;
+  repeated LoadedMod mods = 3;
+  repeated string entrypoints_invoked = 4;
+}
+
+message PingRequest {
+  uint64 seq = 1;
+}
+
+message PingResponse {
+  uint64 seq = 2;
+  uint64 uptime_ms = 3;
+}
+
+message CallTestHookRequest {
+  string input = 1;
+}
+
+message CallTestHookResponse {
+  string output = 1;
+  bool mutated = 2;
+}
+
+message ShutdownRequest {
+  string reason = 1;
+  uint64 timeout_ms = 2;
+}
+
+message ShutdownResponse {
+  bool clean = 1;
+}
+
+message LogEvent {
+  string level = 1;
+  string logger = 2;
+  string message = 3;
+  string stream = 4;
+}
+
+message ModLoadedEvent {
+  string id = 1;
+  string version = 2;
+  uint32 nested_count = 3;
+}
+
+message EntrypointEvent {
+  string stage = 1;
+  string mod_id = 2;
+  string class_name = 3;
+}
+
+message FatalEvent {
+  string message = 1;
+  string stack = 2;
+}
+
+// --- M1 control plane ---
+
+message CommandExecuteRequest {
+  string command = 1;
+  string sender_uuid = 2;
+  string sender_name = 3;
+  uint32 permission_level = 4;
+}
+
+message CommandExecuteResponse {
+  bool handled = 1;
+  int32 result_code = 2;
+  repeated string feedback = 3;
+}
+
+enum PlayerEventKind {
+  PLAYER_EVENT_KIND_UNSPECIFIED = 0;
+  PLAYER_EVENT_KIND_JOIN = 1;
+  PLAYER_EVENT_KIND_LEAVE = 2;
+  PLAYER_EVENT_KIND_RESPAWN = 3;
+  PLAYER_EVENT_KIND_DIMENSION_CHANGE = 4;
+}
+
+message PlayerEvent {
+  PlayerEventKind kind = 1;
+  string uuid = 2;
+  string name = 3;
+  string dimension = 4;
+}
+
+message RegistryQueryRequest {
+  string registry_key = 1;
+  string entry_id = 2;
+  int32 raw_id = 3;
+  bool list_all = 4;
+}
+
+message RegistryEntry {
+  int32 raw_id = 1;
+  string id = 2;
+}
+
+message RegistryQueryResponse {
+  string registry_key = 1;
+  uint32 attributes = 2;
+  repeated RegistryEntry entries = 3;
+}
+
+message PayloadFrame {
+  string channel = 1;
+  string phase = 2;
+  string connection_id = 3;
+  bytes data = 4;
+  bool serverbound = 5;
+}
