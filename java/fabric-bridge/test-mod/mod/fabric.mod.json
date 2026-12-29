@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "ffs_m0_testmod",
+  "version": "1.0.0",
+  "name": "FFS M0 Bridge Test Mod",
+  "environment": "*",
+  "entrypoints": {
+    "preLaunch": [
+      "org.fastfabric.testmod.TestModPreLaunch"
+    ],
+    "main": [
+      "org.fastfabric.testmod.TestModMain"
+    ],
+    "server": [
+      "org.fastfabric.testmod.TestModServer"
+    ]
+  },
+  "mixins": [
+    "testmod.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.20.0",
+    "java": ">=25",
+    "minecraft": "26.4.1"
+  },
+  "jars": [
+    {
+      "file": "META-INF/jars/nested-lib.jar"
+    }
+  ]
+}

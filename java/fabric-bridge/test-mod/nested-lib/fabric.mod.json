@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "ffs_m0_nested",
+  "version": "1.0.0",
+  "name": "FFS M0 Nested Test Library",
+  "environment": "*"
+}
