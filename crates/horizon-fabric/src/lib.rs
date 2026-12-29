@@ -10,6 +10,7 @@ pub mod cache;
 pub mod host;
 pub mod ipc;
 pub mod manifest;
+pub mod proto_ipc;
 pub mod registry_store;
 pub mod wire;
 

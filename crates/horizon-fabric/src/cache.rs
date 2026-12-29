@@ -234,12 +234,18 @@ pub fn ensure_runtime(
 
 fn validate_download_base_url(url: &str, allow_insecure_http: bool) -> Result<(), CacheError> {
     let trimmed = url.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         return Ok(());
     }
     if allow_insecure_http
-        && trimmed.len() >= 7
-        && trimmed[..7].eq_ignore_ascii_case("http://")
+        && trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
         && is_loopback_authority(&trimmed[7..])
     {
         return Ok(());
