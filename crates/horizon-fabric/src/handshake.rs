@@ -54,6 +54,9 @@ pub enum PayloadPhase {
 pub type PayloadHandler =
     Arc<dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, HandshakeError> + Send + Sync>;
 
+/// Default maximum number of completed `fabric:split` payloads buffered before consumption.
+pub const DEFAULT_MAX_REASSEMBLED_QUEUE_LEN: usize = 16;
+
 /// Errors returned by [`PayloadRegistrar`] or [`FabricHandshakeState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandshakeError {
@@ -75,6 +78,10 @@ pub enum HandshakeError {
         channel: String,
         size: usize,
         max: usize,
+    },
+    ReassembledQueueFull {
+        queued_count: usize,
+        queued_bytes: usize,
     },
     InvalidState {
         action: &'static str,
@@ -110,6 +117,13 @@ impl fmt::Display for HandshakeError {
                     "payload on `{channel}` has size {size} exceeding limit {max}"
                 )
             }
+            Self::ReassembledQueueFull {
+                queued_count,
+                queued_bytes,
+            } => write!(
+                f,
+                "reassembled split-payload queue full ({queued_count} items, {queued_bytes} bytes)"
+            ),
             Self::InvalidState { action, phase } => {
                 write!(f, "invalid action `{action}` in handshake phase {phase:?}")
             }
@@ -397,6 +411,7 @@ pub struct FabricHandshakeState {
     sync_complete: bool,
     reassembler: PayloadReassembler,
     reassembled_queue: VecDeque<Vec<u8>>,
+    reassembled_queue_bytes: usize,
 }
 
 impl FabricHandshakeState {
@@ -412,6 +427,7 @@ impl FabricHandshakeState {
             sync_complete: false,
             reassembler: PayloadReassembler::new(max_reassembled),
             reassembled_queue: VecDeque::new(),
+            reassembled_queue_bytes: 0,
         }
     }
 
@@ -441,7 +457,9 @@ impl FabricHandshakeState {
 
     /// Pop the next completed `fabric:split` reassembled payload in FIFO order, if any.
     pub fn take_reassembled(&mut self) -> Option<Vec<u8>> {
-        self.reassembled_queue.pop_front()
+        let payload = self.reassembled_queue.pop_front()?;
+        self.reassembled_queue_bytes = self.reassembled_queue_bytes.saturating_sub(payload.len());
+        Some(payload)
     }
 
     /// Returns `true` when `FinishConfiguration` may be sent to the client.
@@ -556,6 +574,16 @@ impl FabricHandshakeState {
             }
             CHANNEL_FABRIC_SPLIT => {
                 if let Some(full) = self.reassembler.push_chunk(data)? {
+                    let next_bytes = self.reassembled_queue_bytes.saturating_add(full.len());
+                    if self.reassembled_queue.len() >= DEFAULT_MAX_REASSEMBLED_QUEUE_LEN
+                        || next_bytes > self.config.max_reassembled_bytes
+                    {
+                        return Err(HandshakeError::ReassembledQueueFull {
+                            queued_count: self.reassembled_queue.len(),
+                            queued_bytes: self.reassembled_queue_bytes,
+                        });
+                    }
+                    self.reassembled_queue_bytes = next_bytes;
                     self.reassembled_queue.push_back(full);
                 }
                 Ok(Vec::new())
@@ -892,5 +920,22 @@ mod tests {
         assert_eq!(hs.take_reassembled(), Some(first));
         assert_eq!(hs.take_reassembled(), Some(second));
         assert_eq!(hs.take_reassembled(), None);
+
+        // Enforce queue byte cap when peer sends completed split payloads faster than drained.
+        let cfg = FabricHandshakeConfig {
+            max_reassembled_bytes: 16,
+            ..FabricHandshakeConfig::default()
+        };
+        let mut bounded = FabricHandshakeState::new(cfg);
+        bounded.start().unwrap();
+        for chunk in split_payload(b"0123456789", 8).unwrap() {
+            bounded.on_payload(CHANNEL_FABRIC_SPLIT, &chunk).unwrap();
+        }
+        let err = split_payload(b"abcdefghij", 8)
+            .unwrap()
+            .into_iter()
+            .find_map(|chunk| bounded.on_payload(CHANNEL_FABRIC_SPLIT, &chunk).err())
+            .expect("second payload exceeding queue byte cap should fail");
+        assert!(matches!(err, HandshakeError::ReassembledQueueFull { .. }));
     }
 }

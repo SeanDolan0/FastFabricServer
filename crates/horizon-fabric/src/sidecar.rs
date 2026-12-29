@@ -1,0 +1,370 @@
+//! Adapter implementing [`horizon_hooks::fabric::ExternalSidecar`] and
+//! [`horizon_hooks::fabric::ConfigHandshakeSession`] on top of [`FabricHost`] and
+//! [`FabricHandshakeState`].
+//!
+//! No machine-specific paths or external download URLs are hardcoded here. Callers configure
+//! paths explicitly via [`FabricSidecar::configure`] or environment variables:
+//! - `FFS_JAVA_BRIDGE_DIR`: directory containing `launcher.jar` and `bridge.jar`
+//! - `FFS_FABRIC_RUNTIME_DIR`: optional local seed directory for the 7 pinned runtime JARs
+//! - `FFS_FABRIC_MAVEN_URL`: optional HTTPS Maven repository base URL
+//! - `JAVA_HOME`: optional JDK 25 home (`$JAVA_HOME/bin/java`)
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use horizon_hooks::TooLate;
+use horizon_hooks::fabric::{ConfigHandshakeAction, ConfigHandshakeSession, ExternalSidecar};
+
+use crate::handshake::{FabricHandshakeConfig, FabricHandshakeState, HandshakeAction};
+use crate::host::{FabricHost, HostConfig};
+
+const LAUNCHER_JAR: &str = "launcher.jar";
+const BRIDGE_JAR: &str = "bridge.jar";
+
+/// Configurable paths for launching the Fabric sidecar JVM.
+#[derive(Debug, Clone, Default)]
+pub struct FabricSidecarOptions {
+    /// Directory containing `launcher.jar` and `bridge.jar` (`FFS_JAVA_BRIDGE_DIR`).
+    pub bridge_dir: Option<PathBuf>,
+    /// Optional local seed directory containing the 7 pinned runtime JARs (`FFS_FABRIC_RUNTIME_DIR`).
+    pub runtime_dir: Option<PathBuf>,
+    /// Optional HTTPS Maven base URL (`FFS_FABRIC_MAVEN_URL`).
+    pub download_base_url: Option<String>,
+    /// Optional explicit Java binary path (otherwise `$JAVA_HOME/bin/java` or `"java"`).
+    pub java_bin: Option<PathBuf>,
+}
+
+impl FabricSidecarOptions {
+    /// Read sidecar paths from environment variables.
+    pub fn from_env() -> Self {
+        let java_bin = std::env::var_os("JAVA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                let mut p = PathBuf::from(home);
+                p.push("bin");
+                p.push(if cfg!(windows) { "java.exe" } else { "java" });
+                p
+            });
+        Self {
+            bridge_dir: std::env::var_os("FFS_JAVA_BRIDGE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            runtime_dir: std::env::var_os("FFS_FABRIC_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            download_base_url: std::env::var("FFS_FABRIC_MAVEN_URL")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            java_bin,
+        }
+    }
+
+    fn resolve_java_bin(&self) -> PathBuf {
+        self.java_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("java"))
+    }
+}
+
+/// Process-level [`ExternalSidecar`] wrapping [`FabricHost`] and [`FabricHandshakeConfig`].
+pub struct FabricSidecar {
+    options: Mutex<Option<FabricSidecarOptions>>,
+    handshake_config: Mutex<Option<FabricHandshakeConfig>>,
+    host: Mutex<Option<FabricHost>>,
+}
+
+impl Default for FabricSidecar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FabricSidecar {
+    /// Construct an unstarted sidecar ready for registration in `horizon_hooks::fabric`.
+    pub const fn new() -> Self {
+        Self {
+            options: Mutex::new(None),
+            handshake_config: Mutex::new(None),
+            host: Mutex::new(None),
+        }
+    }
+
+    /// Override environment-derived sidecar launch options before [`ExternalSidecar::start`].
+    pub fn configure(&self, options: FabricSidecarOptions) {
+        *self.options.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
+    }
+
+    /// Set the configuration-phase handshake settings used for connecting clients.
+    pub fn set_handshake_config(&self, config: FabricHandshakeConfig) {
+        *self
+            .handshake_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(config);
+    }
+
+    /// Returns `true` when a Fabric sidecar JVM is currently running.
+    pub fn is_running(&self) -> bool {
+        self.host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+impl ExternalSidecar for FabricSidecar {
+    fn start(&self, mods_dir: &Path, game_dir: &Path, _mc_version: &str) -> Result<(), String> {
+        // Fast path: zero JVM spawned when mods/ is missing, empty, or holds no Fabric JARs.
+        if !FabricHost::should_spawn(mods_dir) {
+            return Ok(());
+        }
+
+        let opts = self
+            .options
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(FabricSidecarOptions::from_env);
+
+        let bridge_dir = opts
+            .bridge_dir
+            .clone()
+            .ok_or_else(|| "Fabric mods detected, but FFS_JAVA_BRIDGE_DIR is not set".to_owned())?;
+        let launcher_jar = bridge_dir.join(LAUNCHER_JAR);
+        let bridge_jar = bridge_dir.join(BRIDGE_JAR);
+        if !launcher_jar.is_file() {
+            return Err(format!(
+                "missing Fabric launcher JAR: {}",
+                launcher_jar.display()
+            ));
+        }
+        if !bridge_jar.is_file() {
+            return Err(format!(
+                "missing Fabric bridge JAR: {}",
+                bridge_jar.display()
+            ));
+        }
+
+        let mut config = HostConfig::new(
+            mods_dir.to_path_buf(),
+            game_dir.to_path_buf(),
+            launcher_jar,
+            bridge_jar,
+        );
+        config.java_bin = opts.resolve_java_bin();
+        config.runtime_cache.runtime_override_dir = opts.runtime_dir;
+        config.runtime_cache.download_base_url = opts.download_base_url;
+
+        let host = FabricHost::start(config).map_err(|e| e.to_string())?;
+        let mut slot = self.host.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut previous) = slot.replace(host) {
+            drop(slot);
+            let _ = previous.shutdown("replaced by new start");
+        }
+        Ok(())
+    }
+
+    fn stop(&self, reason: &str) {
+        let host = self
+            .host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut host) = host {
+            let _ = host.shutdown(reason);
+        }
+    }
+
+    fn new_config_handshake(&self) -> Option<Box<dyn ConfigHandshakeSession>> {
+        if !self.is_running() {
+            return None;
+        }
+        let config = self
+            .handshake_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        Some(Box::new(FabricHandshakeAdapter::new(
+            FabricHandshakeState::new(config),
+        )))
+    }
+}
+
+/// Global process-level Fabric sidecar instance registered by `horizon-game`.
+pub static SIDECAR: FabricSidecar = FabricSidecar::new();
+
+/// Register [`SIDECAR`] into `horizon_hooks::fabric`.
+pub fn register() -> Result<(), TooLate> {
+    horizon_hooks::fabric::register(&SIDECAR)
+}
+
+/// Adapter mapping [`FabricHandshakeState`] to [`ConfigHandshakeSession`].
+pub struct FabricHandshakeAdapter {
+    inner: FabricHandshakeState,
+}
+
+impl FabricHandshakeAdapter {
+    pub fn new(inner: FabricHandshakeState) -> Self {
+        Self { inner }
+    }
+}
+
+fn map_actions(actions: Vec<HandshakeAction>) -> Vec<ConfigHandshakeAction> {
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            HandshakeAction::SendPayload { channel, data } => {
+                Some(ConfigHandshakeAction::SendPayload { channel, data })
+            }
+            HandshakeAction::SendPing { id } => Some(ConfigHandshakeAction::SendPing(id)),
+            HandshakeAction::Reject { reason } => Some(ConfigHandshakeAction::Reject(reason)),
+            // Both transition `inner.ready_to_finish()` to `true`.
+            HandshakeAction::FinishVanilla | HandshakeAction::ReadyToFinish => None,
+        })
+        .collect()
+}
+
+impl ConfigHandshakeSession for FabricHandshakeAdapter {
+    fn start(&mut self) -> Result<Vec<ConfigHandshakeAction>, String> {
+        self.inner
+            .start()
+            .map(map_actions)
+            .map_err(|e| e.to_string())
+    }
+
+    fn on_payload(
+        &mut self,
+        channel: &str,
+        data: &[u8],
+    ) -> Result<Vec<ConfigHandshakeAction>, String> {
+        self.inner
+            .on_payload(channel, data)
+            .map(map_actions)
+            .map_err(|e| e.to_string())
+    }
+
+    fn on_pong(&mut self, id: i32) -> Result<Vec<ConfigHandshakeAction>, String> {
+        self.inner
+            .on_pong(id)
+            .map(map_actions)
+            .map_err(|e| e.to_string())
+    }
+
+    fn ready_to_finish(&self) -> bool {
+        self.inner.ready_to_finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry_store::{Identifier, RegistryAttributes, RegistryStore};
+    use crate::wire::{
+        CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_REGISTRY_SYNC,
+        CHANNEL_REGISTRY_SYNC_COMPLETE, CommonVersionPayload, FABRIC_PING_ID, SyncCompletePayload,
+    };
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io::{Cursor, Write};
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-fabric-sidecar-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_minimal_fabric_jar(path: &Path) {
+        let mut buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut buf));
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"schemaVersion":1,"id":"demo_mod","version":"1.0.0"}"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn start_is_noop_when_mods_dir_has_no_fabric_jars() {
+        let dir = make_temp_dir("empty");
+        let sidecar = FabricSidecar::new();
+        // Configure an invalid bridge dir to prove it is never touched when no Fabric JARs exist.
+        sidecar.configure(FabricSidecarOptions {
+            bridge_dir: None,
+            runtime_dir: None,
+            download_base_url: None,
+            java_bin: None,
+        });
+        sidecar.start(&dir, &dir, "26.4.1").unwrap();
+        assert!(!sidecar.is_running());
+        assert!(sidecar.new_config_handshake().is_none());
+        sidecar.stop("done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_reports_clear_error_when_fabric_mod_present_without_bridge_dir() {
+        let dir = make_temp_dir("missing-bridge");
+        write_minimal_fabric_jar(&dir.join("demo.jar"));
+        let sidecar = FabricSidecar::new();
+        sidecar.configure(FabricSidecarOptions::default());
+        let err = sidecar.start(&dir, &dir, "26.4.1").unwrap_err();
+        assert!(err.contains("FFS_JAVA_BRIDGE_DIR"));
+        assert!(!sidecar.is_running());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handshake_adapter_maps_fabric_actions_and_ready_gate() {
+        let mut store = RegistryStore::new();
+        let reg = store.get_or_create(
+            Identifier::minecraft("block").unwrap(),
+            RegistryAttributes::SYNCED.union(RegistryAttributes::MODDED),
+        );
+        reg.register(Identifier::parse("mymod:ruby").unwrap())
+            .unwrap();
+        let cfg = FabricHandshakeConfig::from_registry_store(&store, vec![1], BTreeSet::new());
+
+        let mut adapter = FabricHandshakeAdapter::new(FabricHandshakeState::new(cfg));
+        let start = adapter.start().unwrap();
+        assert!(
+            start
+                .iter()
+                .any(|a| matches!(a, ConfigHandshakeAction::SendPing(id) if *id == FABRIC_PING_ID))
+        );
+        assert!(!adapter.ready_to_finish());
+
+        let ver = CommonVersionPayload { versions: vec![1] }.encode().unwrap();
+        let ver_reply = adapter.on_payload(CHANNEL_COMMON_VERSION, &ver).unwrap();
+        assert!(matches!(
+            ver_reply.as_slice(),
+            [ConfigHandshakeAction::SendPayload { channel, .. }]
+                if channel == CHANNEL_COMMON_REGISTER
+        ));
+
+        let sync = adapter.on_pong(FABRIC_PING_ID).unwrap();
+        assert!(matches!(
+            sync.as_slice(),
+            [ConfigHandshakeAction::SendPayload { channel, .. }]
+                if channel == CHANNEL_REGISTRY_SYNC
+        ));
+        assert!(!adapter.ready_to_finish());
+
+        let done = adapter
+            .on_payload(
+                CHANNEL_REGISTRY_SYNC_COMPLETE,
+                &SyncCompletePayload.encode(),
+            )
+            .unwrap();
+        assert!(done.is_empty());
+        assert!(adapter.ready_to_finish());
+    }
+}
