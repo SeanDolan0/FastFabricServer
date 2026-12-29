@@ -10,6 +10,7 @@ pub mod cache;
 pub mod host;
 pub mod ipc;
 pub mod manifest;
+pub mod registry_store;
 
 pub use cache::{
     CacheConfig, CacheError, RUNTIME_CACHE_REL, ensure_runtime, runtime_cache_dir, sha256_file,
@@ -25,4 +26,9 @@ pub use ipc::{
 pub use manifest::{
     DEFAULT_MANIFEST, FABRIC_LOADER_VERSION, LOADER_JVM_FLAGS, MAIN_CLASS, MINECRAFT_VERSION,
     ManifestError, REQUIRED_JAVA_VERSION, RUNTIME_JARS, RuntimeJar, RuntimeManifest,
+};
+pub use registry_store::{
+    ApplyReport, DEFAULT_NAMESPACE, Identifier, IdentifierError, RegisterOutcome, Registry,
+    RegistryAttributes, RegistryConflict, RegistryEntrySnapshot, RegistryError, RegistrySnapshot,
+    RegistryStore, STORE_SNAPSHOT_VERSION, StoreSnapshot,
 };

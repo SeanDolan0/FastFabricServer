@@ -33,7 +33,11 @@ pub struct CacheConfig {
     /// Optional local seed directory for offline / airgapped / test setups.
     pub runtime_override_dir: Option<PathBuf>,
     /// Optional Maven base URL (e.g. from config/env) used when a JAR is absent locally.
+    /// Production callers must use `https://`.
     pub download_base_url: Option<String>,
+    /// Allow plaintext `http://` **only** for loopback addresses (`127.0.0.1`, `localhost`,
+    /// `[::1]`) in local tests. Defaults to `false`.
+    pub allow_insecure_http: bool,
     /// HTTP timeout for downloading runtime JARs.
     pub timeout: Duration,
 }
@@ -45,6 +49,7 @@ impl CacheConfig {
             cache_dir: runtime_cache_dir(mods_dir),
             runtime_override_dir: None,
             download_base_url: None,
+            allow_insecure_http: false,
             timeout: DEFAULT_HTTP_TIMEOUT,
         }
     }
@@ -77,6 +82,9 @@ pub enum CacheError {
     },
     DownloadDisabled {
         filename: String,
+    },
+    InsecureDownloadUrl {
+        url: String,
     },
     Http {
         url: String,
@@ -117,6 +125,10 @@ impl fmt::Display for CacheError {
             Self::DownloadDisabled { filename } => write!(
                 f,
                 "runtime JAR {filename} is missing and neither runtime_override_dir nor download_base_url is configured"
+            ),
+            Self::InsecureDownloadUrl { url } => write!(
+                f,
+                "download URL must use https:// (plaintext http:// is permitted only for loopback hosts with allow_insecure_http=true): {url}"
             ),
             Self::Http { url, message } => write!(f, "HTTP download failed for {url}: {message}"),
         }
@@ -185,6 +197,7 @@ pub fn ensure_runtime(
             })?;
             stream_verify_to_part(file, &part, jar)
         } else if let Some(base_url) = &config.download_base_url {
+            validate_download_base_url(base_url, config.allow_insecure_http)?;
             let maven_path = jar.maven_path()?;
             let url = format!("{}/{maven_path}", base_url.trim_end_matches('/'));
             let http = agent
@@ -217,6 +230,34 @@ pub fn ensure_runtime(
     }
 
     Ok(resolved)
+}
+
+fn validate_download_base_url(url: &str, allow_insecure_http: bool) -> Result<(), CacheError> {
+    let trimmed = url.trim();
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Ok(());
+    }
+    if allow_insecure_http
+        && trimmed.len() >= 7
+        && trimmed[..7].eq_ignore_ascii_case("http://")
+        && is_loopback_authority(&trimmed[7..])
+    {
+        return Ok(());
+    }
+    Err(CacheError::InsecureDownloadUrl {
+        url: trimmed.to_owned(),
+    })
+}
+
+fn is_loopback_authority(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split_once(']').map_or("", |(h, _)| h)
+    } else {
+        host_port.split_once(':').map_or(host_port, |(h, _)| h)
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 fn file_matches_pin(path: &Path, jar: &RuntimeJar) -> bool {
@@ -350,6 +391,7 @@ mod tests {
             cache_dir: cache.clone(),
             runtime_override_dir: Some(seed),
             download_base_url: None,
+            allow_insecure_http: false,
             timeout: Duration::from_secs(5),
         };
         let out = ensure_runtime(&manifest, &cfg).expect("seed should succeed");
@@ -362,6 +404,7 @@ mod tests {
             cache_dir: cache,
             runtime_override_dir: None,
             download_base_url: None,
+            allow_insecure_http: false,
             timeout: Duration::from_secs(5),
         };
         let out2 = ensure_runtime(&manifest, &cfg2).expect("cached file should be reused");
@@ -397,6 +440,7 @@ mod tests {
             cache_dir: cache.clone(),
             runtime_override_dir: Some(seed),
             download_base_url: None,
+            allow_insecure_http: false,
             timeout: Duration::from_secs(5),
         };
         let err = ensure_runtime(&manifest, &cfg).expect_err("hash mismatch must fail");
@@ -434,6 +478,7 @@ mod tests {
             cache_dir: cache.clone(),
             runtime_override_dir: Some(seed),
             download_base_url: None,
+            allow_insecure_http: false,
             timeout: Duration::from_secs(5),
         };
         let out = ensure_runtime(&manifest, &cfg).expect("atomic overwrite should repair cache");
@@ -468,6 +513,7 @@ mod tests {
             cache_dir: cache.clone(),
             runtime_override_dir: Some(seed),
             download_base_url: None,
+            allow_insecure_http: false,
             timeout: Duration::from_secs(5),
         };
         let err = ensure_runtime(&manifest, &cfg).expect_err("oversized file must fail");
@@ -477,6 +523,72 @@ mod tests {
         );
         assert!(!cache.join("sample-1.0.jar").exists());
         assert!(!cache.join("sample-1.0.jar.part").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforces_https_and_allows_loopback_http_only_with_flag() {
+        assert!(validate_download_base_url("https://repo.example.invalid/maven", false).is_ok());
+        assert!(matches!(
+            validate_download_base_url("http://repo.example.invalid/maven", false),
+            Err(CacheError::InsecureDownloadUrl { .. })
+        ));
+        assert!(matches!(
+            validate_download_base_url("http://repo.example.invalid/maven", true),
+            Err(CacheError::InsecureDownloadUrl { .. })
+        ));
+        assert!(matches!(
+            validate_download_base_url("http://127.0.0.1:8080/maven", false),
+            Err(CacheError::InsecureDownloadUrl { .. })
+        ));
+        assert!(validate_download_base_url("http://127.0.0.1:8080/maven", true).is_ok());
+        assert!(validate_download_base_url("http://localhost:9000/maven", true).is_ok());
+        assert!(validate_download_base_url("http://[::1]:9000/maven", true).is_ok());
+        assert!(matches!(
+            validate_download_base_url("file:///tmp/maven", true),
+            Err(CacheError::InsecureDownloadUrl { .. })
+        ));
+
+        // Verify a real loopback HTTP download + SHA-256 check when allow_insecure_http=true.
+        use std::net::TcpListener;
+        let payload = b"loopback-http-runtime-bytes";
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(payload).unwrap();
+        });
+
+        let root = temp_dir("loopback-http");
+        let cache = root.join("cache");
+        let digest_leak: &'static str = Box::leak(sha256_bytes(payload).into_boxed_str());
+        let jars: &'static [RuntimeJar] = Box::leak(Box::new([RuntimeJar {
+            maven: "org.example:httpjar:1.0",
+            filename: "httpjar-1.0.jar",
+            sha256: digest_leak,
+            size: payload.len() as u64,
+        }]));
+        let manifest = RuntimeManifest {
+            jars,
+            ..DEFAULT_MANIFEST
+        };
+        let cfg = CacheConfig {
+            cache_dir: cache.clone(),
+            runtime_override_dir: None,
+            download_base_url: Some(format!("http://{addr}")),
+            allow_insecure_http: true,
+            timeout: Duration::from_secs(5),
+        };
+        let out = ensure_runtime(&manifest, &cfg).expect("loopback http download should succeed");
+        server.join().unwrap();
+        assert_eq!(fs::read(&out[0]).unwrap(), payload);
         let _ = fs::remove_dir_all(&root);
     }
 }
