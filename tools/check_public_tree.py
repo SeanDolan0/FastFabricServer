@@ -85,6 +85,10 @@ def prohibited(path):
     # Original Horizon mod sources may also be tracked.
     if parsed.suffix == ".java" and path.startswith(("mods/horizon/src/", "mods/horizon-lab/src/")):
         return not ("/dev/horizonlab/" in path)
+    # Original Fabric bridge Java sources only (no JARs/classes, no Mojang packages).
+    if parsed.suffix == ".java" and path.startswith("java/fabric-bridge/"):
+        folded = path.casefold()
+        return "/net/minecraft/" in folded or "/com/mojang/" in folded
     return parsed.suffix.casefold() in PRIVATE_EXTENSIONS or parsed.name.casefold() in PRIVATE_NAMES
 
 
@@ -431,6 +435,39 @@ def pushed_revisions(stream):
     return revisions
 
 
+def _local_commit_exists(rev):
+    return subprocess.run(
+        ["git", "--no-replace-objects", "cat-file", "-e", f"{rev}^{{commit}}"],
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        capture_output=True,
+    ).returncode == 0
+
+
+def pushed_ranges(stream):
+    """Read Git's pre-push ref updates and scope each push to commits not already on the base.
+
+    On a blob-less clone, scanning a new branch back to the root commit fetches thousands of
+    historical blobs. Scoping against remote_oid (when present locally) or origin/main /
+    upstream/main checks only the commits this push introduces.
+    """
+    fallback_base = next(
+        (ref for ref in ("origin/main", "upstream/main") if _local_commit_exists(ref)),
+        None,
+    )
+    ranges = []
+    for line in stream:
+        _local_ref, local_oid, _remote_ref, remote_oid = line.split()
+        if not local_oid.strip("0"):
+            continue
+        if remote_oid.strip("0") and _local_commit_exists(remote_oid):
+            ranges.append(f"{remote_oid}..{local_oid}")
+        elif fallback_base:
+            ranges.append(f"{fallback_base}..{local_oid}")
+        else:
+            ranges.append(local_oid)
+    return ranges
+
+
 def retired_paths(paths, revisions):
     retired = paths & HISTORICAL_FILES
     if not retired:
@@ -456,23 +493,35 @@ def main():
     mode.add_argument("--range", metavar="BASE..HEAD", help="Inspect the commits of a revision range")
     args = parser.parse_args()
     # CI checks out every branch, so `--all` would fail main on any other branch's file: scan HEAD's ancestry.
-    revisions = (pushed_revisions(sys.stdin) if args.pre_push else [args.range] if args.range
-                 else ["HEAD"] if args.history else None)
-    history = args.history or args.pre_push or bool(args.range)
-    # Millions of entries in a long history repeat a few thousand paths: judge each path once.
-    paths = paths_in_repository(history, revisions)
-    if history:
-        paths.difference_update(retired_paths(paths, revisions))
-    rejected = sorted(path for path in paths if path and prohibited(path))
-    tables = set()
-    if history:
-        # History/range/push modes judge only the selected committed objects. The index can hold
-        # staged work that is not published, so inspecting it here would reject a deletion-only or
-        # empty push for unrelated staged content. No revisions means no table scan at all.
-        if revisions:
-            tables.update(table_blobs_in_revisions(revisions, args.range, remember=args.pre_push))
+    if args.pre_push:
+        specs = pushed_ranges(sys.stdin)
+        rejected = set()
+        tables = set()
+        for spec in specs:
+            range_spec = spec if ".." in spec else None
+            revisions = [spec]
+            paths = paths_in_repository(True, revisions)
+            paths.difference_update(retired_paths(paths, revisions))
+            rejected.update(path for path in paths if path and prohibited(path))
+            tables.update(table_blobs_in_revisions(revisions, range_spec, remember=True))
+        rejected = sorted(rejected)
     else:
-        tables.update(copied_tables())
+        revisions = [args.range] if args.range else ["HEAD"] if args.history else None
+        history = args.history or bool(args.range)
+        # Millions of entries in a long history repeat a few thousand paths: judge each path once.
+        paths = paths_in_repository(history, revisions)
+        if history:
+            paths.difference_update(retired_paths(paths, revisions))
+        rejected = sorted(path for path in paths if path and prohibited(path))
+        tables = set()
+        if history:
+            # History/range modes judge only the selected committed objects. The index can hold
+            # staged work that is not published, so inspecting it here would reject a deletion-only or
+            # empty push for unrelated staged content. No revisions means no table scan at all.
+            if revisions:
+                tables.update(table_blobs_in_revisions(revisions, args.range, remember=False))
+        else:
+            tables.update(copied_tables())
     if tables:
         print("Vanilla's data fixer tables come from the player's jar (horizon-prepare), not from Git:",
               file=sys.stderr)
