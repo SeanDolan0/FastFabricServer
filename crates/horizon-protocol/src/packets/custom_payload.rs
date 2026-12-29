@@ -50,6 +50,46 @@ pub const SERVERBOUND_LIMIT: usize = 32_767;
 /// ClientboundCustomPayloadPacket.MAX_PAYLOAD_SIZE in vanilla 26.3.
 pub const CLIENTBOUND_LIMIT: usize = 1_048_576;
 
+/// Standard plugin-channel registration payload (`minecraft:register`).
+pub const CHANNEL_REGISTER: &str = "minecraft:register";
+/// Standard plugin-channel unregistration payload (`minecraft:unregister`).
+pub const CHANNEL_UNREGISTER: &str = "minecraft:unregister";
+/// Common networking protocol version negotiation payload (`c:version`).
+pub const CHANNEL_COMMON_VERSION: &str = "c:version";
+/// Common networking channel registration payload (`c:register`).
+pub const CHANNEL_COMMON_REGISTER: &str = "c:register";
+/// Split-frame transport payload (`fabric:split`).
+pub const CHANNEL_FABRIC_SPLIT: &str = "fabric:split";
+/// Configuration registry sync payload (`fabric:registry/sync`).
+pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
+/// Configuration registry sync completion payload (`fabric:registry/sync/complete`).
+pub const CHANNEL_FABRIC_REGISTRY_SYNC_COMPLETE: &str = "fabric:registry/sync/complete";
+
+/// All standard Fabric/common handshake and framing channel identifiers.
+pub const FABRIC_HANDSHAKE_CHANNELS: &[&str] = &[
+    CHANNEL_REGISTER,
+    CHANNEL_UNREGISTER,
+    CHANNEL_COMMON_VERSION,
+    CHANNEL_COMMON_REGISTER,
+    CHANNEL_FABRIC_SPLIT,
+    CHANNEL_FABRIC_REGISTRY_SYNC,
+    CHANNEL_FABRIC_REGISTRY_SYNC_COMPLETE,
+];
+
+/// Returns `true` when `channel` is a standard Fabric/common handshake or split-frame
+/// channel valid in the given `(play, clientbound)` protocol direction.
+pub fn is_fabric_handshake_channel(channel: &str, play: bool, clientbound: bool) -> bool {
+    match channel {
+        CHANNEL_REGISTER | CHANNEL_UNREGISTER | CHANNEL_COMMON_REGISTER | CHANNEL_FABRIC_SPLIT => {
+            true
+        }
+        CHANNEL_COMMON_VERSION => !play,
+        CHANNEL_FABRIC_REGISTRY_SYNC => !play && clientbound,
+        CHANNEL_FABRIC_REGISTRY_SYNC_COMPLETE => !play && !clientbound,
+        _ => false,
+    }
+}
+
 /// Common payload with a directional unknown-id limit, excluding the identifier.
 /// Registered payloads use their own codec constraints, not this discard cap.
 pub struct PayloadCodec<const CLIENTBOUND: bool, const PLAY: bool>;
@@ -96,7 +136,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         crate::custom_book::CHANNEL => play || clientbound,
         // Configuration both ways (the capability), play clientbound only.
         crate::viewed_levels::CHANNEL => !play || clientbound,
-        _ => false,
+        _ => is_fabric_handshake_channel(channel, play, clientbound),
     }
 }
 
@@ -118,6 +158,9 @@ impl<const CLIENTBOUND: bool, const PLAY: bool> PayloadCodec<CLIENTBOUND, PLAY> 
         } else {
             SERVERBOUND_LIMIT
         };
+        if is_fabric_handshake_channel(channel, PLAY, CLIENTBOUND) && size > limit {
+            return Err(Error::payload_too_large(channel, size, limit));
+        }
         let registered = codecs.map_or_else(
             || uses_registered_payload_codec(channel, PLAY, CLIENTBOUND),
             |codecs| codecs.contains(channel, PLAY, CLIENTBOUND),
@@ -521,6 +564,118 @@ mod tests {
             payload.data.push(0);
             assert!(encode(payload).unwrap_err().0.contains("PayloadTooLarge"));
         }
+    }
+
+    #[test]
+    fn fabric_handshake_channels_enforce_phase_direction_and_caps() {
+        // Expected valid receiving directions: (config C2S, config S2C, play C2S, play S2C).
+        let cases = [
+            (CHANNEL_REGISTER, [true, true, true, true]),
+            (CHANNEL_UNREGISTER, [true, true, true, true]),
+            (CHANNEL_COMMON_VERSION, [true, true, false, false]),
+            (CHANNEL_COMMON_REGISTER, [true, true, true, true]),
+            (CHANNEL_FABRIC_SPLIT, [true, true, true, true]),
+            (CHANNEL_FABRIC_REGISTRY_SYNC, [false, true, false, false]),
+            (
+                CHANNEL_FABRIC_REGISTRY_SYNC_COMPLETE,
+                [true, false, false, false],
+            ),
+        ];
+        assert_eq!(FABRIC_HANDSHAKE_CHANNELS.len(), cases.len());
+
+        for (channel, expected) in cases {
+            assert!(is_reserved_channel(channel), "{channel} should be reserved");
+            for ((play, clientbound), allowed) in
+                [(false, false), (false, true), (true, false), (true, true)]
+                    .into_iter()
+                    .zip(expected)
+            {
+                assert_eq!(
+                    is_fabric_handshake_channel(channel, play, clientbound),
+                    allowed,
+                    "{channel} play={play} clientbound={clientbound}"
+                );
+                assert_eq!(
+                    uses_registered_payload_codec(channel, play, clientbound),
+                    allowed,
+                    "registered seam mismatch for {channel} play={play} clientbound={clientbound}"
+                );
+            }
+        }
+
+        // Exact directional size limits enforced even though these channels are registered.
+        assert!(ServerboundPayload::check(CHANNEL_COMMON_VERSION, SERVERBOUND_LIMIT, None).is_ok());
+        assert!(
+            ServerboundPayload::check(CHANNEL_COMMON_VERSION, SERVERBOUND_LIMIT + 1, None).is_err()
+        );
+        assert!(ClientboundPayload::check(CHANNEL_COMMON_VERSION, CLIENTBOUND_LIMIT, None).is_ok());
+        assert!(
+            ClientboundPayload::check(CHANNEL_COMMON_VERSION, CLIENTBOUND_LIMIT + 1, None).is_err()
+        );
+        assert!(
+            ClientboundPayload::check(CHANNEL_FABRIC_REGISTRY_SYNC, CLIENTBOUND_LIMIT, None)
+                .is_ok()
+        );
+        assert!(
+            ClientboundPayload::check(CHANNEL_FABRIC_REGISTRY_SYNC, CLIENTBOUND_LIMIT + 1, None)
+                .is_err()
+        );
+        assert!(
+            ServerboundPayload::check(
+                CHANNEL_FABRIC_REGISTRY_SYNC_COMPLETE,
+                SERVERBOUND_LIMIT,
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            ServerboundPayload::check(
+                CHANNEL_FABRIC_REGISTRY_SYNC_COMPLETE,
+                SERVERBOUND_LIMIT + 1,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            ClientboundPlayPayload::check(CHANNEL_FABRIC_SPLIT, CLIENTBOUND_LIMIT, None).is_ok()
+        );
+        assert!(
+            ClientboundPlayPayload::check(CHANNEL_FABRIC_SPLIT, CLIENTBOUND_LIMIT + 1, None)
+                .is_err()
+        );
+        assert!(
+            ServerboundPlayPayload::check(CHANNEL_FABRIC_SPLIT, SERVERBOUND_LIMIT, None).is_ok()
+        );
+        assert!(
+            ServerboundPlayPayload::check(CHANNEL_FABRIC_SPLIT, SERVERBOUND_LIMIT + 1, None)
+                .is_err()
+        );
+
+        // Even with a PayloadCodecs snapshot, oversized Fabric handshake frames stay capped.
+        let codecs = PayloadCodecs::from_channels([(
+            CHANNEL_FABRIC_REGISTRY_SYNC.into(),
+            PayloadProtocol::Configuration,
+            PayloadFlow::ToClient,
+        )]);
+        assert!(
+            ClientboundPayload::check(
+                CHANNEL_FABRIC_REGISTRY_SYNC,
+                CLIENTBOUND_LIMIT + 1,
+                Some(&codecs),
+            )
+            .is_err()
+        );
+
+        // Existing engine & unknown channels stay unchanged.
+        assert!(is_reserved_channel(crate::payload_negotiation::CHANNEL));
+        assert!(is_reserved_channel("minecraft:brand"));
+        assert!(!is_reserved_channel("example:custom_mod_channel"));
+        assert!(!is_fabric_handshake_channel(
+            "horizon:payloads",
+            false,
+            true
+        ));
+        assert!(!is_fabric_handshake_channel("minecraft:brand", false, true));
     }
 
     fn check(limit: usize, decode: impl Fn(&[u8]) -> Result<()>) {
