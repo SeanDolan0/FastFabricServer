@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WITH_TEST_MOD=0
 OUT_DIR="${FFS_JAVA_BUILD_DIR:-/tmp/ffs-java-bridge-build}"
 RUNTIME_DIR="${FFS_FABRIC_RUNTIME_DIR:-}"
+MC_LIBS_DIR="${FFS_MC_LIBS_DIR:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,13 +22,17 @@ while [[ $# -gt 0 ]]; do
       RUNTIME_DIR="$2"
       shift 2
       ;;
+    --mc-libs-dir)
+      MC_LIBS_DIR="$2"
+      shift 2
+      ;;
     -h|--help)
       cat <<EOF
-Usage: build.sh [--out <dir>] [--runtime-dir <dir>] [--with-test-mod]
+Usage: build.sh [--out <dir>] [--runtime-dir <dir>] [--mc-libs-dir <dir>] [--with-test-mod]
 
 Compiles the Java 25 Fabric bridge into two separate JARs:
   <out>/launcher.jar  (placed on -cp)
-  <out>/bridge.jar    (MUST stay off -cp; unlocked into KnotClassLoader)
+  <out>/bridge.jar    (MUST stay off -cp; unlocked into KnotClassLoader; includes clean-room facade)
 
 With --with-test-mod, also builds the M0 E2E fixture mod into:
   <out>/mods/m0-test-mod.jar (embedding META-INF/jars/nested-lib.jar)
@@ -40,6 +45,19 @@ EOF
       ;;
   esac
 done
+
+if [[ -z "$MC_LIBS_DIR" && -n "${MC_DIR:-}" && -d "${MC_DIR}/libraries" ]]; then
+  MC_LIBS_DIR="${MC_DIR}/libraries"
+fi
+
+DFU_JAR="${FFS_DFU_JAR:-}"
+BRIGADIER_JAR="${FFS_BRIGADIER_JAR:-}"
+if [[ -z "$DFU_JAR" && -n "$MC_LIBS_DIR" ]]; then
+  DFU_JAR="$(find "$MC_LIBS_DIR/com/mojang/datafixerupper" -name 'datafixerupper-11.0.22.jar' -print -quit 2>/dev/null || true)"
+fi
+if [[ -z "$BRIGADIER_JAR" && -n "$MC_LIBS_DIR" ]]; then
+  BRIGADIER_JAR="$(find "$MC_LIBS_DIR/com/mojang/brigadier" -name 'brigadier-1.3.11.jar' -print -quit 2>/dev/null || true)"
+fi
 
 if [[ -z "$RUNTIME_DIR" ]]; then
   if [[ -n "${FABRIC_TEST_DIR:-}" && -d "${FABRIC_TEST_DIR}/runtime" ]]; then
@@ -93,8 +111,19 @@ cp -r "$SCRIPT_DIR/launcher/META-INF" "$OUT_DIR/classes/launcher/"
 "$JAR_TOOL" --create --file "$OUT_DIR/launcher.jar" -C "$OUT_DIR/classes/launcher" .
 
 # 2. Compile bridge.jar (MUST stay off -cp; zero dependency on launcher.jar)
-mapfile -t BRIDGE_SRCS < <(find "$SCRIPT_DIR/bridge" -name '*.java' | sort)
-"$JAVAC" --release 25 -encoding UTF-8 -Xlint:all -cp "$RUNTIME_CP" \
+# Includes clean-room official-named net.minecraft.* facade classes.
+if [[ -z "$DFU_JAR" || ! -f "$DFU_JAR" ]]; then
+  echo "ERROR: datafixerupper-11.0.22.jar not found. Set MC_DIR, FFS_MC_LIBS_DIR, or FFS_DFU_JAR." >&2
+  exit 1
+fi
+if [[ -z "$BRIGADIER_JAR" || ! -f "$BRIGADIER_JAR" ]]; then
+  echo "ERROR: brigadier-1.3.11.jar not found. Set MC_DIR, FFS_MC_LIBS_DIR, or FFS_BRIGADIER_JAR." >&2
+  exit 1
+fi
+FACADE_CP="${RUNTIME_CP}:$DFU_JAR:$BRIGADIER_JAR"
+
+mapfile -t BRIDGE_SRCS < <(find "$SCRIPT_DIR/bridge" "$SCRIPT_DIR/facade" -name '*.java' | sort)
+"$JAVAC" --release 25 -encoding UTF-8 -Xlint:all -cp "$FACADE_CP" \
   -d "$OUT_DIR/classes/bridge" "${BRIDGE_SRCS[@]}"
 "$JAR_TOOL" --create --file "$OUT_DIR/bridge.jar" -C "$OUT_DIR/classes/bridge" .
 

@@ -74,9 +74,18 @@ FINGERPRINT_RES = [re.compile(pattern) for pattern in TABLE_FINGERPRINTS]
 
 def prohibited(path):
     parsed = PurePosixPath(path)
+    # Clean-room official-named net.minecraft.* facade sources are allowed strictly under
+    # java/fabric-bridge/facade/net/minecraft/ (no JARs/classes, no com/mojang, no nested private roots).
+    facade_mc_java = (
+        parsed.suffix == ".java"
+        and path.startswith("java/fabric-bridge/facade/net/minecraft/")
+        and "/com/mojang/" not in path.casefold()
+    )
     for depth, part in enumerate(parsed.parts, 1):
         if part.casefold() in PRIVATE_ROOTS:
             directory = "/".join(parsed.parts[:depth])
+            if facade_mc_java and directory == "java/fabric-bridge/facade/net/minecraft":
+                continue
             if directory not in PUBLIC_DIRECTORIES:
                 return True
     # Original JDK-only tools are an exact allowlist; recovered game Java stays private.
@@ -85,7 +94,8 @@ def prohibited(path):
     # Original Horizon mod sources may also be tracked.
     if parsed.suffix == ".java" and path.startswith(("mods/horizon/src/", "mods/horizon-lab/src/")):
         return not ("/dev/horizonlab/" in path)
-    # Original Fabric bridge Java sources only (no JARs/classes, no Mojang packages).
+    if facade_mc_java:
+        return False
     if parsed.suffix == ".java" and path.startswith("java/fabric-bridge/"):
         folded = path.casefold()
         return "/net/minecraft/" in folded or "/com/mojang/" in folded
