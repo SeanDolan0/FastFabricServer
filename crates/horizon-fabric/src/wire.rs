@@ -260,9 +260,18 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Validate a Minecraft `Identifier` (`namespace:path`).
+/// Validate a Minecraft `Identifier` (`namespace:path`) up to `DEFAULT_MAX_UTF_LEN`.
 pub fn validate_identifier(id: &str) -> Result<(&str, &str), WireError> {
-    if id.is_empty() || id.len() > MAX_CHANNEL_NAME_LEN {
+    validate_identifier_with_max(id, DEFAULT_MAX_UTF_LEN)
+}
+
+/// Validate a plugin-channel `Identifier` (`namespace:path`) up to `MAX_CHANNEL_NAME_LEN` (`128`).
+pub fn validate_channel_id(id: &str) -> Result<(&str, &str), WireError> {
+    validate_identifier_with_max(id, MAX_CHANNEL_NAME_LEN)
+}
+
+fn validate_identifier_with_max(id: &str, max_len: usize) -> Result<(&str, &str), WireError> {
+    if id.is_empty() || id.len() > max_len {
         return Err(WireError::InvalidIdentifier(id.to_owned()));
     }
     let (ns, path) = match id.split_once(':') {
@@ -314,7 +323,7 @@ impl RegistrationPayload {
         }
         let mut out = Vec::new();
         for (i, ch) in self.channels.iter().enumerate() {
-            validate_identifier(ch)?;
+            validate_channel_id(ch)?;
             if i > 0 {
                 out.push(0);
             }
@@ -342,7 +351,7 @@ impl RegistrationPayload {
                 });
             }
             let s = std::str::from_utf8(part).map_err(|e| WireError::InvalidUtf8(e.to_string()))?;
-            validate_identifier(s)?;
+            validate_channel_id(s)?;
             if seen.insert(s.to_owned()) {
                 if channels.len() >= MAX_CHANNELS {
                     return Err(WireError::CountExceeded {
@@ -443,7 +452,7 @@ impl CommonRegisterPayload {
         write_utf(&mut out, &self.protocol, DEFAULT_MAX_UTF_LEN)?;
         write_varint(&mut out, self.channels.len() as i32);
         for ch in &self.channels {
-            validate_identifier(ch)?;
+            validate_channel_id(ch)?;
             write_utf(&mut out, ch, MAX_CHANNEL_NAME_LEN)?;
         }
         Ok(out)
@@ -467,7 +476,7 @@ impl CommonRegisterPayload {
         let mut channels = BTreeSet::new();
         for _ in 0..count {
             let ch = r.read_utf(MAX_CHANNEL_NAME_LEN)?;
-            validate_identifier(&ch)?;
+            validate_channel_id(&ch)?;
             channels.insert(ch);
         }
         r.finish()?;
@@ -963,6 +972,32 @@ mod tests {
         let mut r = Reader::new(&encoded);
         assert_eq!(r.read_varint().unwrap(), 2); // 2 registry namespaces
         assert_eq!(r.read_utf(DEFAULT_MAX_UTF_LEN).unwrap(), "");
+    }
+
+    #[test]
+    fn long_registry_entry_id_round_trips_while_channel_id_stays_capped() {
+        let long_id = format!("mymod:{}", "a".repeat(200));
+        assert!(long_id.len() > MAX_CHANNEL_NAME_LEN);
+
+        // Channel payloads must still reject > 128-byte identifiers.
+        let reg = RegistrationPayload {
+            channels: vec![long_id.clone()],
+        };
+        assert!(matches!(reg.encode(), Err(WireError::InvalidIdentifier(_))));
+
+        let mut entries = BTreeMap::new();
+        entries.insert(long_id, 0);
+        let mut registries = BTreeMap::new();
+        registries.insert(
+            "minecraft:block".into(),
+            RegistrySyncSection {
+                attributes: 0,
+                entries,
+            },
+        );
+        let payload = RegistrySyncPayload { registries };
+        let encoded = payload.encode().unwrap();
+        assert_eq!(RegistrySyncPayload::decode(&encoded).unwrap(), payload);
     }
 
     #[test]
