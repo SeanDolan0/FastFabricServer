@@ -264,6 +264,7 @@ type PendingSender = mpsc::Sender<Result<Value, IpcError>>;
 
 struct IpcState {
     pending: HashMap<u64, PendingSender>,
+    ready: Option<ReadyEvent>,
     events: VecDeque<BridgeEvent>,
     logs: VecDeque<LogEntry>,
     log_capacity: usize,
@@ -326,6 +327,7 @@ impl IpcClient {
         let shared = Arc::new(Shared {
             state: Mutex::new(IpcState {
                 pending: HashMap::new(),
+                ready: None,
                 events: VecDeque::new(),
                 logs: VecDeque::with_capacity(log_capacity.min(256)),
                 log_capacity,
@@ -428,19 +430,56 @@ impl IpcClient {
         }
     }
 
-    /// Wait for the initial `ready` event from the bridge.
+    /// Wait for the initial `ready` event from the bridge (reads the dedicated `ready` slot so
+    /// high event volume cannot evict it).
     pub fn wait_ready(&self, timeout: Duration) -> Result<ReadyEvent, IpcError> {
-        match self.wait_event("ready", timeout)? {
-            BridgeEvent::Ready(ready) => Ok(ready),
-            other => Err(IpcError::Disconnected {
-                reason: format!("expected ready event, got {}", other.name()),
-            }),
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(ready) = &state.ready {
+                return Ok(ready.clone());
+            }
+            if let Some(reason) = &state.disconnected {
+                return Err(IpcError::Disconnected {
+                    reason: reason.clone(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(IpcError::EventTimeout {
+                    event: "ready".to_owned(),
+                    timeout,
+                });
+            }
+            let (guard, wait_res) = self
+                .shared
+                .notify
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if wait_res.timed_out() {
+                if let Some(ready) = &state.ready {
+                    return Ok(ready.clone());
+                }
+                if let Some(reason) = &state.disconnected {
+                    return Err(IpcError::Disconnected {
+                        reason: reason.clone(),
+                    });
+                }
+                return Err(IpcError::EventTimeout {
+                    event: "ready".to_owned(),
+                    timeout,
+                });
+            }
         }
     }
 
     /// Wait until an event with the given name has been received (checks already-buffered events
     /// first so fast startup events like `ready` are never missed).
     pub fn wait_event(&self, event_name: &str, timeout: Duration) -> Result<BridgeEvent, IpcError> {
+        if event_name == "ready" {
+            return self.wait_ready(timeout).map(BridgeEvent::Ready);
+        }
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -616,6 +655,11 @@ fn handle_stdout_line(line: &str, shared: &Arc<Shared>, on_event: Option<&EventC
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             match &event {
                 BridgeEvent::Log(log) => state.push_log(LogEntry::Structured(log.clone())),
+                BridgeEvent::Ready(ready) => {
+                    state.ready = Some(ready.clone());
+                    state.push_event(event.clone());
+                    shared.notify.notify_all();
+                }
                 _ => {
                     state.push_event(event.clone());
                     shared.notify.notify_all();
@@ -748,5 +792,49 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(fatal, BridgeEvent::Fatal(_)));
+    }
+
+    #[test]
+    fn ready_event_survives_event_ring_eviction() {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(IpcState {
+                pending: HashMap::new(),
+                ready: None,
+                events: VecDeque::new(),
+                logs: VecDeque::new(),
+                log_capacity: 10,
+                disconnected: None,
+            }),
+            notify: Condvar::new(),
+        });
+
+        handle_stdout_line(
+            r#"{"event":"ready","params":{"protocol":1,"java_version":"25.0.5","loader_version":"0.20.1"}}"#,
+            &shared,
+            None,
+        );
+        for i in 0..(DEFAULT_EVENT_HISTORY_CAPACITY + 50) {
+            let line = format!(
+                r#"{{"event":"mod_loaded","params":{{"id":"mod_{i}","version":"1.0.0","nested_count":0}}}}"#
+            );
+            handle_stdout_line(&line, &shared, None);
+        }
+
+        let state = shared.state.lock().unwrap();
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|e| matches!(e, BridgeEvent::Ready(_))),
+            "ready should have rolled off the bounded event ring"
+        );
+        assert_eq!(
+            state.ready,
+            Some(ReadyEvent {
+                protocol: 1,
+                java_version: "25.0.5".to_owned(),
+                loader_version: "0.20.1".to_owned(),
+            })
+        );
     }
 }
