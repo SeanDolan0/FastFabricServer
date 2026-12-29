@@ -734,13 +734,10 @@ mod tests {
 
     #[test]
     fn integration_resolves_real_fabric_api_on_server_if_present() {
-        let path = std::env::var_os("FABRIC_API_JAR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    "/home/seand/Projects/FastFabricServer/.local/fabric-test/fabric-api-0.170.1+26.4.1.jar",
-                )
-            });
+        let Some(path) = std::env::var_os("FABRIC_API_JAR").map(PathBuf::from) else {
+            eprintln!("skipping real fabric-api resolver test (FABRIC_API_JAR not set)");
+            return;
+        };
         if !path.is_file() {
             eprintln!(
                 "skipping real fabric-api resolver test (not present at {})",
