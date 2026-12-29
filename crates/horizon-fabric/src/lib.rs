@@ -11,6 +11,7 @@ pub mod host;
 pub mod ipc;
 pub mod manifest;
 pub mod registry_store;
+pub mod wire;
 
 pub use cache::{
     CacheConfig, CacheError, RUNTIME_CACHE_REL, ensure_runtime, runtime_cache_dir, sha256_file,
