@@ -5,6 +5,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.ArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import net.minecraft.server.commands.BanIpCommands;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.commands.Commands}.
@@ -28,7 +29,7 @@ public class Commands {
             CommandDispatcher<CommandSourceStack> dispatcher,
             CommandSelection selection,
             CommandBuildContext buildContext) {
-        // Intentionally minimal; Fabric's CommandsMixin injects CommandRegistrationCallback at RETURN.
+        BanIpCommands.register(dispatcher);
     }
 
     public CommandDispatcher<CommandSourceStack> getDispatcher() {
