@@ -15,6 +15,7 @@ pub mod manifest;
 pub mod proto_ipc;
 pub mod registry_store;
 pub mod sidecar;
+pub mod supervised;
 pub mod wire;
 
 pub use cache::{
