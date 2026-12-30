@@ -63,6 +63,8 @@ pub(super) struct EngineChannels {
     pub menu_extra_rev: super::menu_extra_rev::Capability,
     /// Its `horizon:chunk_cache` answer: the chunks it holds.
     pub chunk_ref: super::chunk_ref::Capability,
+    /// Optional external mod-runtime configuration handshake session (`None` when inactive).
+    pub fabric_handshake: Option<Box<dyn horizon_hooks::fabric::ConfigHandshakeSession>>,
 }
 impl EngineChannels {
     /// Whether `payload` was one of these channels' and is taken, or the reason that closes the
@@ -236,6 +238,9 @@ pub(super) trait ConfigSink {
         &mut self,
         payload: cfg::CustomPayload,
     ) -> Result<Option<cfg::CustomPayload>, String>;
+    fn fabric_session_mut(
+        &mut self,
+    ) -> Option<&mut Box<dyn horizon_hooks::fabric::ConfigHandshakeSession>>;
 }
 impl ConfigSink for ConfigIo<'_> {
     fn client_build(&self) -> Option<&str> {
@@ -255,6 +260,11 @@ impl ConfigSink for ConfigIo<'_> {
         payload: cfg::CustomPayload,
     ) -> Result<Option<cfg::CustomPayload>, String> {
         ConfigIo::application(self, payload)
+    }
+    fn fabric_session_mut(
+        &mut self,
+    ) -> Option<&mut Box<dyn horizon_hooks::fabric::ConfigHandshakeSession>> {
+        self.channels.fabric_handshake.as_mut()
     }
 }
 pub(super) struct LockedConfigSink<'a, 'w> {
@@ -288,6 +298,55 @@ impl ConfigSink for LockedConfigSink<'_, '_> {
             }
         }
     }
+    fn fabric_session_mut(
+        &mut self,
+    ) -> Option<&mut Box<dyn horizon_hooks::fabric::ConfigHandshakeSession>> {
+        self.channels.fabric_handshake.as_mut()
+    }
+}
+
+/// Fabric configuration-phase ping probe ID (`AbstractChanneledNetworkAddon`).
+const FABRIC_PING_ID: i32 = 0x00FA_B71C;
+
+/// Execute actions returned by an external configuration handshake session.
+pub(super) fn apply_fabric_actions(
+    c: &mut impl ConfigSink,
+    actions: Vec<horizon_hooks::fabric::ConfigHandshakeAction>,
+) -> Result<(), String> {
+    use horizon_hooks::fabric::ConfigHandshakeAction;
+    for action in actions {
+        match action {
+            ConfigHandshakeAction::SendPayload { channel, data } => {
+                c.send(
+                    &cfg::Clientbound::CustomPayload(cfg::CustomPayload { channel, data }).encode(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            ConfigHandshakeAction::SendPing(id) => {
+                c.send(&cfg::Clientbound::Ping(cfg::Ping { id }).encode())
+                    .map_err(|e| e.to_string())?;
+            }
+            ConfigHandshakeAction::Reject(reason) => {
+                return Err(payload_disconnect(c, reason));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Begin the external configuration handshake, emitting its initial probes.
+pub(super) fn start_fabric_handshake(c: &mut impl ConfigSink) -> Result<(), String> {
+    let Some(session) = c.fabric_session_mut() else {
+        return Ok(());
+    };
+    let actions = session.start().map_err(|e| payload_disconnect(c, e))?;
+    apply_fabric_actions(c, actions)
+}
+
+/// Returns `true` when no external handshake is active or it is ready to finish configuration.
+pub(super) fn fabric_ready_to_finish(c: &mut impl ConfigSink) -> bool {
+    c.fabric_session_mut()
+        .is_none_or(|session| session.ready_to_finish())
 }
 
 pub(super) fn send_payload_control(
@@ -362,9 +421,42 @@ pub(super) fn receive_configuration(
         return Ok(None);
     }
     match packet {
-        cfg::Serverbound::CustomPayload(payload) => c
-            .application(payload)
-            .map(|payload| payload.map(cfg::Serverbound::CustomPayload)),
+        cfg::Serverbound::CustomPayload(payload) => {
+            let is_fabric_channel =
+                horizon_protocol::packets::custom_payload::is_fabric_handshake_channel(
+                    &payload.channel,
+                    false,
+                    false,
+                );
+            if is_fabric_channel && c.fabric_session_mut().is_some() {
+                let is_list = super::announced_channels::is_list_channel(&payload.channel);
+                let actions = {
+                    let session = c.fabric_session_mut().expect("checked is_some");
+                    session
+                        .on_payload(&payload.channel, &payload.data)
+                        .map_err(|e| payload_disconnect(c, e))?
+                };
+                if is_list {
+                    let _ = c.application(payload)?;
+                }
+                apply_fabric_actions(c, actions)?;
+                return Ok(None);
+            }
+            c.application(payload)
+                .map(|payload| payload.map(cfg::Serverbound::CustomPayload))
+        }
+        cfg::Serverbound::Pong(ping) => {
+            if let Some(session) = c.fabric_session_mut() {
+                let actions = session
+                    .on_pong(ping.id)
+                    .map_err(|e| payload_disconnect(c, e))?;
+                apply_fabric_actions(c, actions)?;
+                if ping.id == FABRIC_PING_ID {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(cfg::Serverbound::Pong(ping)))
+        }
         packet => Ok(Some(packet)),
     }
 }
@@ -516,5 +608,295 @@ mod tests {
                 Control::Offer(transport.local.manifest.clone())
             );
         }
+    }
+
+    struct MockHandshakeSession {
+        seen_fabric: bool,
+        ready: bool,
+        reject_vanilla: bool,
+        seen_payloads: Vec<String>,
+    }
+
+    impl horizon_hooks::fabric::ConfigHandshakeSession for MockHandshakeSession {
+        fn start(&mut self) -> Result<Vec<horizon_hooks::fabric::ConfigHandshakeAction>, String> {
+            use horizon_hooks::fabric::ConfigHandshakeAction;
+            Ok(vec![
+                ConfigHandshakeAction::SendPayload {
+                    channel: "minecraft:register".to_owned(),
+                    data: b"c:version\0".to_vec(),
+                },
+                ConfigHandshakeAction::SendPayload {
+                    channel: "c:version".to_owned(),
+                    data: vec![1, 1],
+                },
+                ConfigHandshakeAction::SendPing(FABRIC_PING_ID),
+            ])
+        }
+
+        fn on_payload(
+            &mut self,
+            channel: &str,
+            _data: &[u8],
+        ) -> Result<Vec<horizon_hooks::fabric::ConfigHandshakeAction>, String> {
+            self.seen_payloads.push(channel.to_owned());
+            if channel == "c:version" || channel == "c:register" {
+                self.seen_fabric = true;
+            }
+            if channel == "fabric:registry/sync/complete" {
+                self.ready = true;
+            }
+            Ok(Vec::new())
+        }
+
+        fn on_pong(
+            &mut self,
+            id: i32,
+        ) -> Result<Vec<horizon_hooks::fabric::ConfigHandshakeAction>, String> {
+            use horizon_hooks::fabric::ConfigHandshakeAction;
+            if id != FABRIC_PING_ID {
+                return Ok(Vec::new());
+            }
+            if !self.seen_fabric {
+                if self.reject_vanilla {
+                    return Ok(vec![ConfigHandshakeAction::Reject(
+                        "missing required Fabric mods".to_owned(),
+                    )]);
+                }
+                self.ready = true;
+                return Ok(Vec::new());
+            }
+            Ok(vec![ConfigHandshakeAction::SendPayload {
+                channel: "fabric:registry/sync".to_owned(),
+                data: vec![0],
+            }])
+        }
+
+        fn ready_to_finish(&self) -> bool {
+            self.ready
+        }
+    }
+
+    fn feed_config_packet(
+        io: &mut ConfigIo<'_>,
+        client: &mut Connection,
+        transport: &Transport,
+        negotiation: &mut Negotiation,
+        packet: cfg::Serverbound,
+    ) -> Result<Option<cfg::Serverbound>, String> {
+        let encoded = packet.encode();
+        client.send(&encoded).unwrap();
+        let (id, payload) = io.connection.recv().unwrap();
+        receive_configuration(io, id, &payload, transport, negotiation)
+    }
+
+    #[test]
+    fn fabric_handshake_inactive_leaves_pong_and_finish_unchanged() {
+        let (client, server) = Pipe::pair();
+        let mut client = Connection::local(client);
+        let mut server = Connection::local(server);
+        let transport = Transport::empty();
+        let mut negotiation = Negotiation::new(transport.local.manifest.clone());
+        let (events, _rx) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+
+        assert!(fabric_ready_to_finish(&mut io));
+        for ping_id in [0, FABRIC_PING_ID] {
+            let out = feed_config_packet(
+                &mut io,
+                &mut client,
+                &transport,
+                &mut negotiation,
+                cfg::Serverbound::Pong(cfg::Ping { id: ping_id }),
+            )
+            .unwrap();
+            assert!(matches!(out, Some(cfg::Serverbound::Pong(p)) if p.id == ping_id));
+        }
+    }
+
+    #[test]
+    fn fabric_handshake_vanilla_allowed_and_rejected_policies() {
+        // Allowed vanilla client finishes on FABRIC_PING_ID pong.
+        {
+            let (client, server) = Pipe::pair();
+            let mut client = Connection::local(client);
+            let mut server = Connection::local(server);
+            let transport = Transport::empty();
+            let mut negotiation = Negotiation::new(transport.local.manifest.clone());
+            let (events, _rx) = super::super::event_channel_with_capacity(1 << 20);
+            let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+            io.channels.fabric_handshake = Some(Box::new(MockHandshakeSession {
+                seen_fabric: false,
+                ready: false,
+                reject_vanilla: false,
+                seen_payloads: Vec::new(),
+            }));
+
+            assert!(!fabric_ready_to_finish(&mut io));
+            let out = feed_config_packet(
+                &mut io,
+                &mut client,
+                &transport,
+                &mut negotiation,
+                cfg::Serverbound::Pong(cfg::Ping { id: FABRIC_PING_ID }),
+            )
+            .unwrap();
+            assert!(out.is_none(), "FABRIC_PING_ID pong must be consumed");
+            assert!(fabric_ready_to_finish(&mut io));
+        }
+
+        // Rejected vanilla client receives Disconnect packet with reason.
+        {
+            let (client, server) = Pipe::pair();
+            let mut client = Connection::local(client);
+            let mut server = Connection::local(server);
+            let transport = Transport::empty();
+            let mut negotiation = Negotiation::new(transport.local.manifest.clone());
+            let (events, _rx) = super::super::event_channel_with_capacity(1 << 20);
+            let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+            io.channels.fabric_handshake = Some(Box::new(MockHandshakeSession {
+                seen_fabric: false,
+                ready: false,
+                reject_vanilla: true,
+                seen_payloads: Vec::new(),
+            }));
+
+            let err = feed_config_packet(
+                &mut io,
+                &mut client,
+                &transport,
+                &mut negotiation,
+                cfg::Serverbound::Pong(cfg::Ping { id: FABRIC_PING_ID }),
+            )
+            .unwrap_err();
+            assert!(err.contains("missing required Fabric mods"), "{err}");
+
+            let (id, payload) = client.recv().unwrap();
+            assert!(matches!(
+                cfg::Clientbound::decode(id, &payload).unwrap(),
+                cfg::Clientbound::Disconnect(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn fabric_handshake_happy_path_preserves_announced_and_non_fabric_pong() {
+        let (client, server) = Pipe::pair();
+        let mut client = Connection::local(client);
+        let mut server = Connection::local(server);
+        let transport = Transport::empty();
+        let mut negotiation = Negotiation::new(transport.local.manifest.clone());
+        let (events, _rx) = super::super::event_channel_with_capacity(1 << 20);
+        let mut io = ConfigIo::new(&mut server, transport.clone(), events).unwrap();
+        io.channels.fabric_handshake = Some(Box::new(MockHandshakeSession {
+            seen_fabric: false,
+            ready: false,
+            reject_vanilla: true,
+            seen_payloads: Vec::new(),
+        }));
+
+        start_fabric_handshake(&mut io).unwrap();
+        let (id, payload) = client.recv().unwrap();
+        assert!(matches!(
+            cfg::Clientbound::decode(id, &payload).unwrap(),
+            cfg::Clientbound::CustomPayload(p) if p.channel == "minecraft:register"
+        ));
+        let (id, payload) = client.recv().unwrap();
+        assert!(matches!(
+            cfg::Clientbound::decode(id, &payload).unwrap(),
+            cfg::Clientbound::CustomPayload(p) if p.channel == "c:version"
+        ));
+        let (id, payload) = client.recv().unwrap();
+        assert!(matches!(
+            cfg::Clientbound::decode(id, &payload).unwrap(),
+            cfg::Clientbound::Ping(p) if p.id == FABRIC_PING_ID
+        ));
+
+        // minecraft:register reaches BOTH AnnouncedChannels and the Fabric session.
+        assert!(
+            feed_config_packet(
+                &mut io,
+                &mut client,
+                &transport,
+                &mut negotiation,
+                cfg::Serverbound::CustomPayload(CustomPayload {
+                    channel: "minecraft:register".into(),
+                    data: b"c:version\0fabric:registry/sync\0".to_vec(),
+                }),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            io.channels.announced.as_ref().unwrap().list(),
+            ["c:version", "fabric:registry/sync"]
+        );
+
+        // c:version & c:register are consumed by the Fabric session.
+        for (channel, data) in [
+            ("c:version", vec![1, 1]),
+            ("c:register", b"configuration".to_vec()),
+        ] {
+            assert!(
+                feed_config_packet(
+                    &mut io,
+                    &mut client,
+                    &transport,
+                    &mut negotiation,
+                    cfg::Serverbound::CustomPayload(CustomPayload {
+                        channel: channel.into(),
+                        data,
+                    }),
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // Non-Fabric Pong(0) passes through untouched for content_identity.
+        let out = feed_config_packet(
+            &mut io,
+            &mut client,
+            &transport,
+            &mut negotiation,
+            cfg::Serverbound::Pong(cfg::Ping { id: 0 }),
+        )
+        .unwrap();
+        assert!(matches!(out, Some(cfg::Serverbound::Pong(p)) if p.id == 0));
+
+        // Fabric Pong(0x00FA_B71C) emits fabric:registry/sync and keeps gate closed until complete.
+        assert!(
+            feed_config_packet(
+                &mut io,
+                &mut client,
+                &transport,
+                &mut negotiation,
+                cfg::Serverbound::Pong(cfg::Ping { id: FABRIC_PING_ID }),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!fabric_ready_to_finish(&mut io));
+        let (id, payload) = client.recv().unwrap();
+        assert!(matches!(
+            cfg::Clientbound::decode(id, &payload).unwrap(),
+            cfg::Clientbound::CustomPayload(p) if p.channel == "fabric:registry/sync"
+        ));
+
+        // fabric:registry/sync/complete opens the finish gate.
+        assert!(
+            feed_config_packet(
+                &mut io,
+                &mut client,
+                &transport,
+                &mut negotiation,
+                cfg::Serverbound::CustomPayload(CustomPayload {
+                    channel: "fabric:registry/sync/complete".into(),
+                    data: Vec::new(),
+                }),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(fabric_ready_to_finish(&mut io));
     }
 }

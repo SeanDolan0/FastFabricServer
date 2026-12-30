@@ -11,8 +11,8 @@ mod cauldron_wire;
 mod payload_order_tests;
 mod payloads;
 use super::config_payloads::{
-    ConfigIo, LockedConfigSink, negotiation_disconnect, payload_disconnect, receive_configuration,
-    send_payload_control,
+    ConfigIo, LockedConfigSink, fabric_ready_to_finish, negotiation_disconnect, payload_disconnect,
+    receive_configuration, send_payload_control, start_fabric_handshake,
 };
 use super::{
     Body, Joined, NetEvent, OneOrMany, Out, Shared, chunk_cache,
@@ -2522,6 +2522,10 @@ fn configure(
     // Query must precede known packs even for empty installations: a client
     // answers it before its pack reply, so the barrier cannot overtake its Offer.
     send_payload_control(c, horizon_protocol::payload_negotiation::Control::Query)?;
+    if let Some(session) = horizon_hooks::fabric::new_config_handshake() {
+        c.channels.fabric_handshake = Some(session);
+        start_fabric_handshake(c)?;
+    }
     // Horizon clients announce their list after recognizing our brand, before
     // answering known packs. That reply orders the announcement without a ping.
     let server_mods = horizon_protocol::mod_list::local();
@@ -2891,6 +2895,27 @@ fn configure(
     if ended {
         return Err("configuration payload epoch ended".into());
     }
+    while !fabric_ready_to_finish(c) {
+        let (id, payload) = recv_within(c, &mut automatic)?;
+        let Some(packet) = receive_configuration(
+            c,
+            id,
+            &payload,
+            &payload_transport,
+            &mut payload_negotiation,
+        )?
+        else {
+            continue;
+        };
+        match packet {
+            cfg::Serverbound::ClientInformation(i) => info = i,
+            cfg::Serverbound::CookieResponse(_) => {
+                return refuse_cookie_in_configuration(c, shared, user);
+            }
+            cfg::Serverbound::SelectKnownPacks(_) => return Err(UNEXPECTED_TASK.into()),
+            _ => {}
+        }
+    }
     send(c, cfg::Clientbound::FinishConfiguration(Empty))?;
     loop {
         let (id, payload) = recv_within(c, &mut automatic)?;
@@ -2915,6 +2940,7 @@ fn configure(
         }
     }
     payload_transport.finish_configuration()?;
+    c.channels.fabric_handshake = None;
     let channels = std::mem::take(&mut c.channels);
     c.finish()?;
     let hidden_cauldron_kind = if brand == "horizon" && sync.content_identity.is_some() {
