@@ -14,6 +14,7 @@ import net.minecraft.server.packs.resources.ResourceManager;
  */
 public class RegistryDataLoader {
     public static final List<RegistryData<?>> WORLD_REGISTRIES = new ArrayList<>();
+    public static final List<RegistryData<?>> DIMENSION_REGISTRIES = new ArrayList<>();
     public static final List<RegistryData<?>> RELOADABLE_REGISTRIES = new ArrayList<>();
     static final List<RegistryData<?>> SYNCHRONIZED_REGISTRIES = new ArrayList<>();
 
@@ -39,8 +40,8 @@ public class RegistryDataLoader {
     private static CompletableFuture<RegistryAccess.Frozen> lambda$load$0(
             List<?> registries, List<?> data, Executor executor) {
         createContext(registries, data);
-        return CompletableFuture.supplyAsync(RegistryAccess::empty, executor)
-                .thenApplyAsync(r -> r, executor);
+        return CompletableFuture.<Void>completedFuture(null)
+                .thenApplyAsync(v -> RegistryAccess.empty(), executor);
     }
 
     private static HolderGetter.Provider createContext(List<?> a, List<?> b) {

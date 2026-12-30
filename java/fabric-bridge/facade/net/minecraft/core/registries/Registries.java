@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.core.registries;
 
+import net.minecraft.advancements.Advancement;
 import net.minecraft.core.Registry;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.storage.loot.LootTable;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.core.registries.Registries}.
  */
 public class Registries {
+    public static final ResourceKey<Registry<Advancement>> ADVANCEMENT = createRegistryKey("advancement");
     public static final ResourceKey<Registry<Object>> BIOME = createRegistryKey("worldgen/biome");
     public static final ResourceKey<Registry<Object>> ENCHANTMENT = createRegistryKey("enchantment");
+    public static final ResourceKey<Registry<LootTable>> LOOT_TABLE = createRegistryKey("loot_table");
 
     private Registries() {}
 

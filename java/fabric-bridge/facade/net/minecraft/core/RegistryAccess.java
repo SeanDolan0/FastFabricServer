@@ -17,9 +17,14 @@ public interface RegistryAccess {
         return Stream.empty();
     }
 
-    default <E> Optional<? extends HolderLookup.RegistryLookup<E>> lookup(
+    default <E> Optional<Registry<E>> lookup(
             ResourceKey<? extends Registry<? extends E>> key) {
         return Optional.empty();
+    }
+
+    @SuppressWarnings("unchecked")
+    default <E> Registry<E> lookupOrThrow(ResourceKey<? extends Registry<? extends E>> key) {
+        return lookup(key).orElseGet(() -> new MappedRegistry<>((ResourceKey<? extends Registry<E>>) key));
     }
 
     interface Frozen extends RegistryAccess {}
