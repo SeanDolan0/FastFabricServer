@@ -42,6 +42,7 @@ def find_libs() -> tuple[list[Path], Path]:
     parent_rels = [
         "com/mojang/datafixerupper/11.0.22/datafixerupper-11.0.22.jar",
         "com/mojang/authlib/13.0.85/authlib-13.0.85.jar",
+        "com/mojang/logging/1.7.12/logging-1.7.12.jar",
         "com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar",
         "com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar",
         "it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar",

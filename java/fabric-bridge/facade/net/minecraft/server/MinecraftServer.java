@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.server;
 
+import com.mojang.datafixers.DataFixer;
+import java.net.Proxy;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import net.minecraft.commands.Commands;
@@ -13,11 +17,18 @@ import net.minecraft.network.protocol.status.ServerStatus;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.progress.LevelLoadListener;
 import net.minecraft.server.notifications.NotificationManager;
+import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.saveddata.SavedData;
+import net.minecraft.world.level.saveddata.SavedDataType;
+import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.level.storage.LevelStorageSource;
+import net.minecraft.world.level.storage.SavedDataStorage;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.server.MinecraftServer}.
@@ -25,18 +36,53 @@ import net.minecraft.world.level.Level;
 public class MinecraftServer {
     private final Commands commands;
     private final String serverVersion;
-    private final NotificationManager notifications = new NotificationManager();
+    private final NotificationManager notifications;
     private final Map<ResourceKey<Level>, ServerLevel> levels = new LinkedHashMap<>();
+    private final SavedDataStorage savedDataStorage = new SavedDataStorage();
     private ReloadableResources resources;
     private volatile boolean running;
+
+    public MinecraftServer(
+            Thread serverThread,
+            LevelStorageSource.LevelStorageAccess storageSource,
+            PackRepository packRepository,
+            WorldStem worldStem,
+            Optional<?> worldData,
+            Proxy proxy,
+            DataFixer fixerUpper,
+            Services services,
+            LevelLoadListener levelLoadListener,
+            boolean isDemo,
+            NotificationManager notificationManager,
+            long startTime) {
+        this.serverVersion = "26.4.1";
+        this.commands = new Commands(Commands.CommandSelection.DEDICATED);
+        this.notifications = notificationManager == null ? new NotificationManager() : notificationManager;
+        this.resources = createDefaultResources(this.commands);
+        this.savedDataStorage.set(new SavedDataType<>("init"), new SavedData());
+    }
 
     public MinecraftServer() {
         this("26.4.1", new Commands(Commands.CommandSelection.DEDICATED));
     }
 
     public MinecraftServer(String serverVersion, Commands commands) {
-        this.serverVersion = serverVersion;
-        this.commands = commands;
+        this(
+                Thread.currentThread(),
+                new LevelStorageSource.LevelStorageAccess(),
+                new PackRepository(),
+                new WorldStem(),
+                Optional.empty(),
+                Proxy.NO_PROXY,
+                null,
+                new Services(),
+                new LevelLoadListener() {},
+                false,
+                new NotificationManager(),
+                0L);
+    }
+
+    private static ReloadableResources createDefaultResources(Commands commands) {
         ReloadableServerResources managers = new ReloadableServerResources(
                 new ReloadableServerRegistries.LoadResult(),
                 FeatureFlagSet.of(),
@@ -44,7 +90,7 @@ public class MinecraftServer {
                 List.of(),
                 PermissionSet.NO_PERMISSIONS,
                 List.of());
-        this.resources = new ReloadableResources(new CloseableResourceManager() {
+        return new ReloadableResources(new CloseableResourceManager() {
             @Override
             public void close() {}
         }, managers);
@@ -76,6 +122,10 @@ public class MinecraftServer {
 
     public Map<ResourceKey<Level>, ServerLevel> getLevels() {
         return Collections.unmodifiableMap(levels);
+    }
+
+    public Path getWorldPath(LevelResource resource) {
+        return Path.of(resource.id());
     }
 
     public boolean initServer() {

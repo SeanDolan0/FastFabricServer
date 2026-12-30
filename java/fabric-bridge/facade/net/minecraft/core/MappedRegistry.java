@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.core;
 
+import com.mojang.serialization.Lifecycle;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import it.unimi.dsi.fastutil.objects.ObjectList;
+import it.unimi.dsi.fastutil.objects.Reference2IntMap;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -15,35 +22,57 @@ import net.minecraft.resources.ResourceKey;
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.core.MappedRegistry}.
  *
- * <p>Provides deterministic raw-id bijection compatible with Fabric's registry sync model.
+ * <p>Field names/types match {@code MappedRegistryMixin} and {@code MappedRegistryAccessor}.
  */
-public class MappedRegistry<T> implements Registry<T> {
+public class MappedRegistry<T> implements WritableRegistry<T> {
     private final ResourceKey<? extends Registry<T>> key;
-    private final IdMapper<T> idMapper = new IdMapper<>();
-    private final Map<Identifier, ResourceKey<T>> byLocation = new LinkedHashMap<>();
-    private final Map<ResourceKey<T>, T> byKey = new LinkedHashMap<>();
-    private final Map<T, ResourceKey<T>> toKey = new IdentityHashMap<>();
+    private final ObjectList<Holder.Reference<T>> byId = new ObjectArrayList<>();
+    private final Reference2IntMap<T> toId = new Reference2IntOpenHashMap<>();
+    private final Map<Identifier, Holder.Reference<T>> byLocation = new LinkedHashMap<>();
+    private final Map<ResourceKey<T>, Holder.Reference<T>> byKey = new LinkedHashMap<>();
+    private final Map<T, Holder.Reference<T>> byValue = new IdentityHashMap<>();
+    private final Map<ResourceKey<T>, RegistrationInfo> registrationInfos = new IdentityHashMap<>();
+    private final Lifecycle registryLifecycle;
     boolean frozen;
 
     public MappedRegistry(ResourceKey<? extends Registry<T>> key) {
-        this.key = Objects.requireNonNull(key, "key");
+        this(key, Lifecycle.stable(), false);
     }
 
-    public T register(ResourceKey<T> entryKey, T value) {
+    public MappedRegistry(ResourceKey<? extends Registry<T>> key, Lifecycle lifecycle) {
+        this(key, lifecycle, false);
+    }
+
+    public MappedRegistry(
+            ResourceKey<? extends Registry<T>> key, Lifecycle lifecycle, boolean hasIntrusiveHolders) {
+        this.key = Objects.requireNonNull(key, "key");
+        this.registryLifecycle = lifecycle;
+        this.toId.defaultReturnValue(DEFAULT);
+    }
+
+    protected void validateWrite() {
         if (frozen) {
-            throw new IllegalStateException("Registry is already frozen (trying to add key " + entryKey + ")");
+            throw new IllegalStateException("Registry is already frozen");
         }
+    }
+
+    @Override
+    public Holder.Reference<T> register(ResourceKey<T> entryKey, T value, RegistrationInfo info) {
+        validateWrite();
         Objects.requireNonNull(entryKey, "entryKey");
         Objects.requireNonNull(value, "value");
-        Identifier id = entryKey.identifier();
         if (byKey.containsKey(entryKey)) {
             throw new IllegalStateException("Duplicate registration for key " + entryKey);
         }
-        byLocation.put(id, entryKey);
-        byKey.put(entryKey, value);
-        toKey.put(value, entryKey);
-        idMapper.add(value);
-        return value;
+        Holder.Reference<T> ref = new Holder.Reference<>(entryKey, value);
+        int id = byId.size();
+        byId.add(ref);
+        toId.put(value, id);
+        byLocation.put(entryKey.identifier(), ref);
+        byKey.put(entryKey, ref);
+        byValue.put(value, ref);
+        registrationInfos.put(entryKey, info == null ? RegistrationInfo.BUILT_IN : info);
+        return ref;
     }
 
     @Override
@@ -53,37 +82,60 @@ public class MappedRegistry<T> implements Registry<T> {
 
     @Override
     public Identifier getKey(T value) {
-        ResourceKey<T> rk = toKey.get(value);
-        return rk == null ? null : rk.identifier();
+        Holder.Reference<T> ref = byValue.get(value);
+        return ref == null ? null : ref.key().identifier();
     }
 
     @Override
     public Optional<ResourceKey<T>> getResourceKey(T value) {
-        return Optional.ofNullable(toKey.get(value));
+        Holder.Reference<T> ref = byValue.get(value);
+        return ref == null ? Optional.empty() : Optional.of(ref.key());
     }
 
     @Override
     public int getId(T value) {
-        return idMapper.getId(value);
+        return toId.getInt(value);
     }
 
     @Override
     public T byId(int id) {
-        return idMapper.byId(id);
+        return id >= 0 && id < byId.size() ? byId.get(id).value() : null;
     }
 
     @Override
     public T getValue(ResourceKey<T> entryKey) {
-        return entryKey == null ? null : byKey.get(entryKey);
+        Holder.Reference<T> ref = entryKey == null ? null : byKey.get(entryKey);
+        return ref == null ? null : ref.value();
     }
 
     @Override
     public T getValue(Identifier id) {
-        if (id == null) {
-            return null;
+        Holder.Reference<T> ref = id == null ? null : byLocation.get(id);
+        return ref == null ? null : ref.value();
+    }
+
+    @Override
+    public Optional<Holder.Reference<T>> get(Identifier id) {
+        return Optional.ofNullable(id == null ? null : byLocation.get(id));
+    }
+
+    @Override
+    public Optional<Holder.Reference<T>> get(ResourceKey<T> entryKey) {
+        return Optional.ofNullable(entryKey == null ? null : byKey.get(entryKey));
+    }
+
+    @Override
+    public Holder.Reference<T> getOrCreateHolderOrThrow(ResourceKey<T> entryKey) {
+        Holder.Reference<T> existing = byKey.get(entryKey);
+        if (existing != null) {
+            return existing;
         }
-        ResourceKey<T> rk = byLocation.get(id);
-        return rk == null ? null : byKey.get(rk);
+        return Holder.Reference.createStandAlone(entryKey);
+    }
+
+    @Override
+    public Optional<RegistrationInfo> registrationInfo(ResourceKey<T> entryKey) {
+        return Optional.ofNullable(registrationInfos.get(entryKey));
     }
 
     @Override
@@ -93,7 +145,11 @@ public class MappedRegistry<T> implements Registry<T> {
 
     @Override
     public Set<Map.Entry<ResourceKey<T>, T>> entrySet() {
-        return Collections.unmodifiableSet(byKey.entrySet());
+        Set<Map.Entry<ResourceKey<T>, T>> entries = new LinkedHashSet<>(byKey.size());
+        for (Map.Entry<ResourceKey<T>, Holder.Reference<T>> e : byKey.entrySet()) {
+            entries.add(new AbstractMap.SimpleImmutableEntry<>(e.getKey(), e.getValue().value()));
+        }
+        return Collections.unmodifiableSet(entries);
     }
 
     @Override
@@ -117,17 +173,27 @@ public class MappedRegistry<T> implements Registry<T> {
         return this;
     }
 
-    public boolean isFrozen() {
-        return frozen;
+    @Override
+    public boolean isEmpty() {
+        return byKey.isEmpty();
+    }
+
+    public Lifecycle registryLifecycle() {
+        return registryLifecycle;
     }
 
     @Override
     public Iterator<T> iterator() {
-        return idMapper.iterator();
+        return byId.stream().map(Holder.Reference::value).iterator();
     }
 
     @Override
     public int size() {
         return byKey.size();
+    }
+
+    @Override
+    public String toString() {
+        return "Registry[" + key + "]";
     }
 }
