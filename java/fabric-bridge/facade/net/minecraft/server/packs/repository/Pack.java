@@ -61,8 +61,14 @@ public class Pack {
             ResourcesSupplier resources,
             PackType type,
             PackSelectionConfig selectionConfig) {
-        Metadata metadata = new Metadata(location.title(), FeatureFlags.DEFAULT_FLAGS, List.of());
+        Metadata metadata = readPackMetadata(location, resources);
         return new Pack(location, resources, metadata, selectionConfig);
+    }
+
+    public static Metadata readPackMetadata(PackLocationInfo location, ResourcesSupplier resources) {
+        PackMetadataResources pack = resources == null ? null : resources.openMetadata(location);
+        List<String> overlaySet = List.of();
+        return new Metadata(location.title(), FeatureFlags.DEFAULT_FLAGS, pack == null ? overlaySet : overlaySet);
     }
 
     public Stream<PackResources> open() {

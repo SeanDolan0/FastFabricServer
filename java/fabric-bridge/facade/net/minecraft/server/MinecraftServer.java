@@ -27,6 +27,7 @@ import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.gamerules.GameRule;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 import net.minecraft.world.level.storage.LevelResource;
@@ -153,6 +154,8 @@ public class MinecraftServer {
     public ChatDecorator getChatDecorator() {
         return ChatDecorator.PLAIN;
     }
+
+    public <T> void onGameRuleChanged(GameRule<T> gameRule, T value) {}
 
     public static WorldDataConfiguration configurePackRepository(
             PackRepository packRepository,
