@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.chat.ChatDecorator;
 import net.minecraft.network.protocol.status.ServerStatus;
 import net.minecraft.resources.Identifier;
@@ -108,6 +109,10 @@ public class MinecraftServer {
 
     public Commands getCommands() {
         return commands;
+    }
+
+    public RegistryAccess.Frozen registryAccess() {
+        return resources.managers().fullRegistries();
     }
 
     public NotificationManager notificationManager() {
