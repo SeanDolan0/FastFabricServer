@@ -65,6 +65,12 @@ pub struct HostConfig {
     pub manifest: &'static RuntimeManifest,
     /// Additional JVM arguments appended after manifest defaults.
     pub extra_jvm_args: Vec<String>,
+    /// Additional parent-classpath JARs (e.g. open-source MC libs like DFU/Guava/Fastutil/Netty).
+    /// Checked against `bridge.jar` so `bridge.jar` can never enter `-cp`.
+    pub extra_classpath: Vec<PathBuf>,
+    /// JARs unlocked into `KnotClassLoader` via `-Dhorizon.fabric.knotLibs` (e.g. Brigadier).
+    /// Never placed on `-cp`.
+    pub knot_libs: Vec<PathBuf>,
     /// Maximum time to wait for the initial `ready` event.
     pub ready_timeout: Duration,
     /// Maximum time to wait for the `boot` RPC response.
@@ -91,6 +97,8 @@ impl fmt::Debug for HostConfig {
             .field("bridge_jar", &self.bridge_jar)
             .field("runtime_cache", &self.runtime_cache)
             .field("extra_jvm_args", &self.extra_jvm_args)
+            .field("extra_classpath", &self.extra_classpath)
+            .field("knot_libs", &self.knot_libs)
             .field("ready_timeout", &self.ready_timeout)
             .field("boot_timeout", &self.boot_timeout)
             .field("call_timeout", &self.call_timeout)
@@ -120,6 +128,8 @@ impl HostConfig {
             runtime_cache,
             manifest: &DEFAULT_MANIFEST,
             extra_jvm_args: Vec::new(),
+            extra_classpath: Vec::new(),
+            knot_libs: Vec::new(),
             ready_timeout: DEFAULT_READY_TIMEOUT,
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
             call_timeout: DEFAULT_CALL_TIMEOUT,
@@ -214,11 +224,17 @@ pub fn build_launch_args(
     config: &HostConfig,
     runtime_jars: &[PathBuf],
 ) -> Result<LaunchCommand, HostError> {
-    let mut classpath = Vec::with_capacity(runtime_jars.len() + 1);
+    let mut classpath = Vec::with_capacity(runtime_jars.len() + config.extra_classpath.len() + 1);
     classpath.extend(runtime_jars.iter().cloned());
+    classpath.extend(config.extra_classpath.iter().cloned());
     classpath.push(config.launcher_jar.clone());
 
     assert_bridge_off_classpath(&config.bridge_jar, &classpath)?;
+    if !config.knot_libs.is_empty() {
+        for lib in &config.knot_libs {
+            assert_bridge_off_classpath(lib, &classpath)?;
+        }
+    }
 
     let cp_joined = std::env::join_paths(&classpath).map_err(|e| HostError::InvalidClasspath {
         message: e.to_string(),
@@ -253,6 +269,18 @@ pub fn build_launch_args(
     args.push(format!("-Dhorizon.game.dir={}", config.game_dir.display()));
     if config.ipc_transport == IpcTransport::Proto {
         args.push("-Dhorizon.fabric.ipc=proto".to_owned());
+    }
+    if !config.knot_libs.is_empty() {
+        let knot_joined =
+            std::env::join_paths(&config.knot_libs).map_err(|e| HostError::InvalidClasspath {
+                message: e.to_string(),
+            })?;
+        let knot_str = knot_joined
+            .into_string()
+            .map_err(|_| HostError::InvalidClasspath {
+                message: "knot_libs contains non-UTF-8 characters".to_owned(),
+            })?;
+        args.push(format!("-Dhorizon.fabric.knotLibs={knot_str}"));
     }
     args.extend(config.extra_jvm_args.iter().cloned());
     args.push("-cp".to_owned());
@@ -1559,6 +1587,7 @@ while True:
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("java"));
 
+        let has_extra_cp = std::env::var_os("FFS_FABRIC_EXTRA_CP").is_some();
         let mut cfg = HostConfig::new(
             mods_dir,
             game_dir,
@@ -1568,6 +1597,12 @@ while True:
         cfg.java_bin = java_bin;
         cfg.ipc_transport = IpcTransport::Proto;
         cfg.runtime_cache.runtime_override_dir = Some(runtime_dir);
+        if let Some(extra_cp) = std::env::var_os("FFS_FABRIC_EXTRA_CP") {
+            cfg.extra_classpath = std::env::split_paths(&extra_cp).collect();
+        }
+        if let Some(knot_libs) = std::env::var_os("FFS_FABRIC_KNOT_LIBS") {
+            cfg.knot_libs = std::env::split_paths(&knot_libs).collect();
+        }
 
         let mut host = FabricHost::start(cfg).expect("real JVM proto FabricHost boot succeeds");
         assert_eq!(host.transport(), IpcTransport::Proto);
@@ -1576,7 +1611,10 @@ while True:
         assert_eq!(ping.seq, 9);
         let hook = host.call_test_hook("hello-proto").unwrap();
         assert_eq!(hook.mutated, expect_mutated);
-        let _ = host.query_registries("minecraft:item", true).unwrap();
+        if has_extra_cp {
+            let reg = host.query_registries("minecraft:item", true).unwrap();
+            assert_eq!(reg.registry_key, "minecraft:item");
+        }
         assert!(host.shutdown("test").unwrap().clean);
         let _ = fs::remove_dir_all(&root);
     }
