@@ -27,16 +27,17 @@ const LAUNCHER_JAR: &str = "launcher.jar";
 const BRIDGE_JAR: &str = "bridge.jar";
 const DEFAULT_SYNC_REGISTRIES: &[&str] = &["minecraft:block", "minecraft:item", "minecraft:fluid"];
 
-/// Parse `FFS_FABRIC_IPC` transport selection (`"proto"` selects binary Protobuf).
+/// Parse `FFS_FABRIC_IPC` transport selection (defaults to [`IpcTransport::Proto`];
+/// set `"json"` to fall back to the legacy M0 line-delimited JSON transport).
 pub fn parse_ipc_transport(raw: Option<&str>) -> IpcTransport {
     match raw.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("proto") => IpcTransport::Proto,
-        _ => IpcTransport::Json,
+        Some(v) if v.eq_ignore_ascii_case("json") => IpcTransport::Json,
+        _ => IpcTransport::Proto,
     }
 }
 
 /// Configurable paths for launching the Fabric sidecar JVM.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FabricSidecarOptions {
     /// Directory containing `launcher.jar` and `bridge.jar` (`FFS_JAVA_BRIDGE_DIR`).
     pub bridge_dir: Option<PathBuf>,
@@ -46,12 +47,26 @@ pub struct FabricSidecarOptions {
     pub download_base_url: Option<String>,
     /// Optional explicit Java binary path (otherwise `$JAVA_HOME/bin/java` or `"java"`).
     pub java_bin: Option<PathBuf>,
-    /// IPC transport selection (`FFS_FABRIC_IPC=proto|json`, defaults to `Json`).
+    /// IPC transport selection (`FFS_FABRIC_IPC=proto|json`, defaults to `Proto`).
     pub ipc_transport: IpcTransport,
     /// Optional extra parent-classpath JARs (`FFS_FABRIC_EXTRA_CP`, path-separator list).
     pub extra_classpath: Vec<PathBuf>,
     /// Optional Knot-unlocked library JARs (`FFS_FABRIC_KNOT_LIBS`, path-separator list).
     pub knot_libs: Vec<PathBuf>,
+}
+
+impl Default for FabricSidecarOptions {
+    fn default() -> Self {
+        Self {
+            bridge_dir: None,
+            runtime_dir: None,
+            download_base_url: None,
+            java_bin: None,
+            ipc_transport: IpcTransport::Proto,
+            extra_classpath: Vec::new(),
+            knot_libs: Vec::new(),
+        }
+    }
 }
 
 impl FabricSidecarOptions {
@@ -628,12 +643,17 @@ mod tests {
     }
 
     #[test]
-    fn parse_ipc_transport_defaults_to_json_and_selects_proto() {
-        assert_eq!(parse_ipc_transport(None), IpcTransport::Json);
-        assert_eq!(parse_ipc_transport(Some("")), IpcTransport::Json);
-        assert_eq!(parse_ipc_transport(Some("json")), IpcTransport::Json);
+    fn parse_ipc_transport_defaults_to_proto_and_allows_json_fallback() {
+        assert_eq!(parse_ipc_transport(None), IpcTransport::Proto);
+        assert_eq!(parse_ipc_transport(Some("")), IpcTransport::Proto);
         assert_eq!(parse_ipc_transport(Some("proto")), IpcTransport::Proto);
         assert_eq!(parse_ipc_transport(Some("PROTO")), IpcTransport::Proto);
+        assert_eq!(parse_ipc_transport(Some("json")), IpcTransport::Json);
+        assert_eq!(parse_ipc_transport(Some("JSON")), IpcTransport::Json);
+        assert_eq!(
+            FabricSidecarOptions::default().ipc_transport,
+            IpcTransport::Proto
+        );
     }
 
     #[test]
