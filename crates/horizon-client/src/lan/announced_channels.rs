@@ -6,10 +6,10 @@ use std::sync::{Mutex, PoisonError};
 /// The channel lists' payload channels.
 pub const REGISTER: &str = "minecraft:register";
 pub const UNREGISTER: &str = "minecraft:unregister";
-/// Channels kept for one connection at most (Bukkit's `CraftPlayer.addChannel` refuses past 128).
-pub const MAX_CHANNELS: usize = 128;
-/// One channel's length at most, in bytes (Bukkit's `Messenger.MAX_CHANNEL_SIZE`).
-pub const MAX_CHANNEL_LEN: usize = 64;
+/// Channels kept for one connection at most (matches Fabric's `AbstractChanneledNetworkAddon`).
+pub const MAX_CHANNELS: usize = 8_192;
+/// One channel's length at most, in bytes (matches Fabric's `AbstractChanneledNetworkAddon`).
+pub const MAX_CHANNEL_LEN: usize = 128;
 
 /// One connection's announced channels, in announcement order.
 #[derive(Debug, Default)]
@@ -111,7 +111,7 @@ mod tests {
             body.extend_from_slice(entry);
             body.push(0);
         }
-        for n in 0..MAX_CHANNELS * 4 {
+        for n in 0..MAX_CHANNELS + 64 {
             body.extend_from_slice(format!("flood:c{n}\0").as_bytes());
         }
         assert!(channels.apply(REGISTER, &body));
