@@ -8,6 +8,7 @@
 
 pub mod jar;
 pub mod metadata;
+pub mod report;
 pub mod resolver;
 pub mod version;
 
@@ -19,6 +20,10 @@ pub use jar::{
 pub use metadata::{
     Entrypoint, Environment, FabricModMetadata, MetadataError, MixinConfig, ModIcon, NestedJarRef,
     Person, Side, is_valid_mod_id,
+};
+pub use report::{
+    CompatStatus, ModCompatReport, analyze_jar, analyze_jar_bytes, extract_mixin_targets,
+    format_markdown, parse_class_tweaker_targets,
 };
 pub use resolver::{
     Diagnostic, DiagnosticCode, DiagnosticSeverity, DuplicatePolicy, Resolution, ResolveError,
