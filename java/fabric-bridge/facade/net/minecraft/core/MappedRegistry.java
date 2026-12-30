@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Stream;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 
@@ -190,6 +191,11 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
     @Override
     public int size() {
         return byKey.size();
+    }
+
+    @Override
+    public Stream<Holder.Reference<T>> listElements() {
+        return byId.stream();
     }
 
     @Override

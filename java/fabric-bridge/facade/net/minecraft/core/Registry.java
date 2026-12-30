@@ -68,6 +68,8 @@ public interface Registry<T> extends IdMap<T>, Keyable {
         return StreamSupport.stream(spliterator(), false);
     }
 
+    Stream<Holder.Reference<T>> listElements();
+
     @Override
     default <U> Stream<U> keys(DynamicOps<U> ops) {
         return keySet().stream().map(id -> ops.createString(id.toString()));
@@ -88,4 +90,6 @@ public interface Registry<T> extends IdMap<T>, Keyable {
         }
         throw new UnsupportedOperationException("Registry is not writable: " + registry.key());
     }
+
+    interface PendingTags<T> {}
 }

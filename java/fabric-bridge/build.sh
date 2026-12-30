@@ -127,6 +127,7 @@ if [[ -n "$MC_LIBS_DIR" && -d "$MC_LIBS_DIR" ]]; then
   for rel in \
     "com/mojang/authlib/13.0.85/authlib-13.0.85.jar" \
     "com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar" \
+    "com/google/code/gson/gson/2.15.0/gson-2.15.0.jar" \
     "it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar" \
     "io/netty/netty-buffer/4.2.19.Final/netty-buffer-4.2.19.Final.jar" \
     "io/netty/netty-codec-base/4.2.19.Final/netty-codec-base-4.2.19.Final.jar" \

@@ -6,6 +6,7 @@ import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.Item;
 
 /**
@@ -71,6 +72,8 @@ public class BuiltInRegistries {
     public static final Registry<Object> DATA_COMPONENT_PREDICATE_TYPE = reg("data_component_predicate_type");
     public static final Registry<Object> CONTEXT_KEY_SET = reg("context_key_set");
     public static final Registry<Object> GAME_RULE = reg("game_rule");
+    public static final Registry<CreativeModeTab> CREATIVE_MODE_TAB =
+            new MappedRegistry<>(Registries.createRegistryKey("creative_mode_tab"));
 
     private BuiltInRegistries() {}
 
