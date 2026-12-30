@@ -69,7 +69,12 @@ Fork: `SeanDolan0/FastFabricServer` (`origin`). Never push or PR to `upstream`.
   3. `m0-test-mod` / `vanilla`: `finished=True ping=True versions=[1] channels=[...]` (1 JVM)
   4. 5 core Fabric API modules + non-`OPTIONAL` `ffs_m1:ruby_req` / `vanilla`: **`rejected as expected (this server requires Fabric mods for registries: minecraft:item)`** over real TCP!
   5. 5 core Fabric API modules + non-`OPTIONAL` `ffs_m1:ruby_req` / `fabric`: **`finished=True ping=True versions=[1] channels=[...] registries=['minecraft:item'] splits=0 sync_complete=True`** over real TCP!
-- [ ] Fabric API `0.170.1+26.4.1` Batch 3+ (`advancement-api-v1`, `creative-tab-api-v1`, `loot-api-v3`, `tag-api-v1` → 20+/38 server modules)
+- [x] PR #36 (`d168208627`) — integrate `CircuitBreaker` + `HealthSnapshot` into `FabricSidecar`
+- [x] PR #37 (`5afacaf0f1`) — record PRs #25–#35, Vanilla `26.4.1` benchmarks, and 5/5 live `FFS_FABRIC_IPC=proto` TCP proof
+- [x] PR #38 (`9ac0a35602`) — Fabric API `0.170.1+26.4.1` Batch 3 (`advancement-api-v1`, `creative-tab-api-v1`, `loot-api-v3`; **19/38 server modules green**)
+- [x] PR #39 (`c1d8677f78`) — default `FabricSidecarOptions` / `FFS_FABRIC_IPC` to **`IpcTransport::Proto`** (keeping `json` fallback)
+- [x] PR #40 (`f54ac35fc8`) — Fabric API `0.170.1+26.4.1` Batch 4 (`menu-api-v1`, `dimensions-v1`, `serialization-api-v1`; **22/38 (58%) server modules green across 13 suites**)
+- [ ] Fabric API `0.170.1+26.4.1` Batch 5+ (`tag-api-v1`, `events-interaction-v0`, `entity-events-v1`, `recipe-api-v1` → 26+/38 server modules)
 - [ ] Real third-party server mod testing (Lithium / FerriteCore / Carpet / etc.)
 - [ ] Live MSPT & multi-player benchmarks vs vanilla / Fabric+Lithium
 
@@ -78,10 +83,14 @@ Fork: `SeanDolan0/FastFabricServer` (`origin`). Never push or PR to `upstream`.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Horizon (empty mods/) | 2 | 912.8 | 401.0 | 497.7 | 0 | 113.7 | 0 |
 | Horizon (+ M0 Fabric test mod) | 2 | 1126.0 | 508.8 | 589.2 | 1 | 139.1 | 0 |
+| Horizon (+ M0 Fabric mod, `proto`) | 2 | 1166.1 | 545.4 | 641.8 | 1 | 163.9 | 0 |
+| **Horizon (+ 5 core Fabric API + `ruby_req`, `proto`)** | 2 | **1531.5** | **613.6** | **691.6** | 1 | **138.8** | 0 |
 | Vanilla 26.4.1 server.jar | 2 | 7704.9 | 966.0 | 991.7 | 1 | 465.1 | 0 |
 
-- **Horizon (+ Fabric JVM) vs Vanilla `26.4.1`:** **6.8× faster startup** (`1126.0` vs `7704.9 ms`), **47.3% lower steady RSS** (`508.8` vs `966.0 MiB`), **40.6% lower peak RSS** (`589.2` vs `991.7 MiB`), **3.3× faster shutdown** (`139.1` vs `465.1 ms`).
-- **Sidecar JVM delta (median):** startup **+213.2 ms**, steady RSS **+107.8 MiB**, peak RSS **+91.5 MiB**, shutdown **+25.4 ms**.
+- **Horizon (+ M0 Fabric JVM) vs Vanilla `26.4.1`:** **6.8× faster startup** (`1126.0` vs `7704.9 ms`), **47.3% lower steady RSS** (`508.8` vs `966.0 MiB`), **40.6% lower peak RSS** (`589.2` vs `991.7 MiB`), **3.3× faster shutdown** (`139.1` vs `465.1 ms`).
+- **Horizon (+ 5 core Fabric API + `ruby_req`, binary Protobuf) vs Vanilla `26.4.1`:** **5.0× faster startup** (`1531.5` vs `7704.9 ms`), **36.5% lower steady RSS** (`613.6` vs `966.0 MiB`), **30.3% lower peak RSS** (`691.6` vs `991.7 MiB`), **3.4× faster shutdown** (`138.8` vs `465.1 ms`).
+- **Sidecar JVM delta (median, M0 vs empty):** startup **+213.2 ms**, steady RSS **+107.8 MiB**, peak RSS **+91.5 MiB**, shutdown **+25.4 ms**.
+- **Incremental cost of 5 core Fabric API + live `RegistryQuery` over M0 (`proto`):** startup **+365.4 ms**, steady RSS **+68.2 MiB**, peak RSS **+49.8 MiB**.
 
 ## Repository Guardrails Confirmed @ `50d13cbc`
 - **Layers (`tools/layers.json`):** `horizon-client` is `engine` (cannot depend on `platform`/`horizon`). `horizon-game` is `platform` (may depend on `engine` + `platform`). `horizon-server` is `horizon` (may depend on `platform` + `horizon` only). Put `horizon-fabric-mods` and `horizon-fabric` in `platform`.
