@@ -13,7 +13,10 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.logging.Handler;
@@ -32,33 +35,54 @@ import net.fabricmc.loader.impl.util.log.LogLevel;
 /**
  * IPC sidecar entrypoint running on the JVM application classpath ({@code launcher.jar}).
  *
- * <p>Saves the real stdout file descriptor for line-delimited JSON IPC, redirects
- * {@link System#out}, {@link System#err}, Fabric Loader logs, and JUL into JSON {@code log}
- * events, boots Fabric via {@link Knot} on demand, and delegates host calls to the
+ * <p>Saves the real stdout file descriptor for line-delimited JSON IPC (default) or
+ * 4-byte big-endian length-prefixed Protobuf IPC ({@code -Dhorizon.fabric.ipc=proto}),
+ * redirects {@link System#out}, {@link System#err}, Fabric Loader logs, and JUL into IPC
+ * log events, boots Fabric via {@link Knot} on demand, and delegates host calls to the
  * Knot-owned {@code bridge.jar}.
  */
 public final class LoaderMain {
     private static final int PROTOCOL_VERSION = 1;
+    private static final String PROP_IPC_MODE = "horizon.fabric.ipc";
     private static final String HOST_CLASS_NAME = "org.fastfabric.bridge.host.FabricHost";
 
     private final long startNanos = System.nanoTime();
     private final ProtocolOut out;
     private final Consumer<String> eventSink;
+    private final Consumer<Object[]> protoEventSink;
 
     private boolean booted;
     private ClassLoader knotLoader;
     private Class<?> hostClass;
+    private Method bootMethod;
+    private Method bootStructuredMethod;
     private Method callTestHookMethod;
+    private Method callTestHookRawMethod;
+    private Method queryRegistryMethod;
     private Method shutdownMethod;
 
     private LoaderMain(ProtocolOut out) {
         this.out = out;
         this.eventSink = out::writeRawJsonLine;
+        this.protoEventSink = this::dispatchProtoHostEvent;
     }
 
     public static void main(String[] args) {
         PrintStream realErr = System.err;
-        ProtocolOut out = new ProtocolOut(FileDescriptor.out, realErr);
+        String ipcMode = System.getProperty(PROP_IPC_MODE, "json").trim();
+        boolean protoMode;
+        if ("json".equalsIgnoreCase(ipcMode) || ipcMode.isEmpty()) {
+            protoMode = false;
+        } else if ("proto".equalsIgnoreCase(ipcMode)) {
+            protoMode = true;
+        } else {
+            realErr.println("[fabric-bridge] Invalid " + PROP_IPC_MODE + " value: " + ipcMode
+                    + " (expected 'json' or 'proto')");
+            System.exit(2);
+            return;
+        }
+
+        ProtocolOut out = new ProtocolOut(FileDescriptor.out, realErr, protoMode);
 
         System.setOut(out.redirectStream("INFO", "stdout", "stdout"));
         System.setErr(out.redirectStream("ERROR", "stderr", "stderr"));
@@ -67,7 +91,11 @@ public final class LoaderMain {
 
         LoaderMain main = new LoaderMain(out);
         try {
-            main.run();
+            if (protoMode) {
+                main.runProto();
+            } else {
+                main.run();
+            }
         } catch (Throwable t) {
             main.emitFatal(t);
             out.close();
@@ -92,14 +120,203 @@ public final class LoaderMain {
             handleLine(trimmed);
         }
 
+        shutdownOnEof();
+        out.close();
+    }
+
+    private void runProto() throws IOException {
+        out.sendProtoEvent(new ProtoIpc.ReadyEvent(
+                PROTOCOL_VERSION,
+                System.getProperty("java.version", "unknown"),
+                FabricLoaderImpl.VERSION));
+
+        while (true) {
+            ProtoIpc.Envelope env = ProtoIpc.readFrame(System.in);
+            if (env == null) {
+                break;
+            }
+            handleProtoEnvelope(env);
+        }
+
+        shutdownOnEof();
+        out.close();
+    }
+
+    private void shutdownOnEof() {
         if (booted && shutdownMethod != null) {
             try {
                 shutdownMethod.invoke(null, "eof");
             } catch (Throwable t) {
-                emitFatal(t);
+                emitFatal(unwrap(t));
             }
         }
+    }
+
+    private void dispatchProtoHostEvent(Object[] ev) {
+        if (ev == null || ev.length == 0 || !(ev[0] instanceof String kind)) {
+            return;
+        }
+        if ("mod_loaded".equals(kind) && ev.length >= 4) {
+            out.sendProtoEvent(new ProtoIpc.ModLoadedEvent(
+                    (String) ev[1],
+                    (String) ev[2],
+                    ((Integer) ev[3]).intValue()));
+        } else if ("entrypoint".equals(kind) && ev.length >= 4) {
+            out.sendProtoEvent(new ProtoIpc.EntrypointEvent(
+                    (String) ev[1],
+                    (String) ev[2],
+                    (String) ev[3]));
+        }
+    }
+
+    private void handleProtoEnvelope(ProtoIpc.Envelope env) {
+        long id = env.id();
+        if (!(env.body() instanceof ProtoIpc.Request req) || req.payload() == null) {
+            out.sendProtoError(id, "invalid_request", "Expected Request envelope with payload", "");
+            return;
+        }
+
+        ProtoIpc.Request.Payload payload = req.payload();
+        if (payload instanceof ProtoIpc.BootRequest b) {
+            handleProtoBoot(id, b);
+        } else if (payload instanceof ProtoIpc.PingRequest p) {
+            handleProtoPing(id, p);
+        } else if (payload instanceof ProtoIpc.CallTestHookRequest h) {
+            handleProtoCallTestHook(id, h);
+        } else if (payload instanceof ProtoIpc.ShutdownRequest s) {
+            handleProtoShutdown(id, s);
+        } else if (payload instanceof ProtoIpc.RegistryQueryRequest q) {
+            handleProtoRegistryQuery(id, q);
+        } else {
+            out.sendProtoError(
+                    id,
+                    "unknown_method",
+                    "Unsupported request: " + payload.getClass().getSimpleName(),
+                    "");
+        }
+    }
+
+    private void handleProtoBoot(long id, ProtoIpc.BootRequest req) {
+        if (booted) {
+            out.sendProtoError(id, "boot_failed", "Fabric host is already booted", "");
+            return;
+        }
+        try {
+            String mcVersion = req.mcVersion().isBlank()
+                    ? HorizonGameProvider.DEFAULT_MC_VERSION
+                    : req.mcVersion();
+            long javaVersion = req.javaVersion() > 0
+                    ? req.javaVersion()
+                    : Runtime.version().feature();
+            String side = req.side().isBlank() ? "server" : req.side();
+            String mappingNs = req.runtimeMappingNamespace().isBlank()
+                    ? HorizonGameProvider.OFFICIAL_NAMESPACE
+                    : req.runtimeMappingNamespace();
+            String modsDirStr = req.modsDir().isBlank()
+                    ? System.getProperty("fabric.modsFolder", "")
+                    : req.modsDir();
+            String gameDirStr = req.gameDir().isBlank()
+                    ? System.getProperty(HorizonGameProvider.PROP_GAME_DIR, ".")
+                    : req.gameDir();
+
+            String err = bootKnot(mcVersion, javaVersion, side, mappingNs, modsDirStr, gameDirStr, req.bridgeJar());
+            if (err != null) {
+                int sep = err.indexOf(':');
+                out.sendProtoError(id, err.substring(0, sep), err.substring(sep + 1), "");
+                return;
+            }
+
+            Object[] result = (Object[]) bootStructuredMethod.invoke(null, protoEventSink);
+            String loaderVersion = (String) result[0];
+            String resolvedMcVersion = (String) result[1];
+            Object[] rawMods = (Object[]) result[2];
+            String[] rawStages = (String[]) result[3];
+
+            List<ProtoIpc.LoadedMod> mods = new ArrayList<>(rawMods.length);
+            for (Object item : rawMods) {
+                Object[] mod = (Object[]) item;
+                mods.add(new ProtoIpc.LoadedMod(
+                        (String) mod[0],
+                        (String) mod[1],
+                        ((Integer) mod[2]).intValue()));
+            }
+            List<String> entrypoints = Arrays.asList(rawStages);
+
+            this.booted = true;
+            out.sendProtoOk(id, new ProtoIpc.BootResponse(
+                    loaderVersion, resolvedMcVersion, mods, entrypoints));
+        } catch (Throwable t) {
+            Throwable root = unwrap(t);
+            emitFatal(root);
+            out.sendProtoError(id, "boot_failed", messageOf(root), "");
+        }
+    }
+
+    private void handleProtoPing(long id, ProtoIpc.PingRequest req) {
+        long uptimeMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        out.sendProtoOk(id, new ProtoIpc.PingResponse(req.seq(), uptimeMs));
+    }
+
+    private void handleProtoCallTestHook(long id, ProtoIpc.CallTestHookRequest req) {
+        if (!booted || callTestHookRawMethod == null || hostClass == null) {
+            out.sendProtoError(id, "boot_failed", "Fabric host is not booted", "");
+            return;
+        }
+        try {
+            String[] res = (String[]) callTestHookRawMethod.invoke(null, req.input());
+            out.sendProtoOk(id, new ProtoIpc.CallTestHookResponse(
+                    res[0], Boolean.parseBoolean(res[1])));
+        } catch (Throwable t) {
+            Throwable root = unwrap(t);
+            out.sendProtoError(id, "hook_failed", messageOf(root), "");
+        }
+    }
+
+    private void handleProtoRegistryQuery(long id, ProtoIpc.RegistryQueryRequest req) {
+        if (!booted || queryRegistryMethod == null || hostClass == null) {
+            out.sendProtoError(id, "boot_failed", "Fabric host is not booted", "");
+            return;
+        }
+        try {
+            Object[] res = (Object[]) queryRegistryMethod.invoke(
+                    null,
+                    req.registryKey(),
+                    req.entryId(),
+                    Integer.valueOf(req.rawId()),
+                    Boolean.valueOf(req.listAll()));
+            String canonicalKey = (String) res[0];
+            int attributes = ((Integer) res[1]).intValue();
+            Object[] rawEntries = (Object[]) res[2];
+            List<ProtoIpc.RegistryEntry> entries = new ArrayList<>(rawEntries.length);
+            for (Object item : rawEntries) {
+                Object[] entry = (Object[]) item;
+                entries.add(new ProtoIpc.RegistryEntry(
+                        ((Integer) entry[0]).intValue(),
+                        (String) entry[1]));
+            }
+            out.sendProtoOk(id, new ProtoIpc.RegistryQueryResponse(
+                    canonicalKey, attributes, entries));
+        } catch (Throwable t) {
+            Throwable root = unwrap(t);
+            String code = (root instanceof IllegalArgumentException)
+                    ? "unknown_registry"
+                    : "registry_query_failed";
+            out.sendProtoError(id, code, messageOf(root), "");
+        }
+    }
+
+    private void handleProtoShutdown(long id, ProtoIpc.ShutdownRequest req) {
+        String reason = req.reason().isBlank() ? "stop" : req.reason();
+        if (booted && shutdownMethod != null) {
+            try {
+                shutdownMethod.invoke(null, reason);
+            } catch (Throwable t) {
+                emitFatal(unwrap(t));
+            }
+        }
+        out.sendProtoOk(id, new ProtoIpc.ShutdownResponse(true));
         out.close();
+        System.exit(0);
     }
 
     private void handleLine(String line) {
@@ -143,80 +360,94 @@ public final class LoaderMain {
             String gameDirStr = extractString(params, "game_dir", System.getProperty(HorizonGameProvider.PROP_GAME_DIR, "."));
             String bridgeJarStr = extractString(params, "bridge_jar", "");
 
-            if (!"server".equalsIgnoreCase(side)) {
-                out.sendError(id, "boot_failed", "Unsupported side for M0 bridge: " + side, null);
+            String err = bootKnot(mcVersion, javaVersion, side, mappingNs, modsDirStr, gameDirStr, bridgeJarStr);
+            if (err != null) {
+                int sep = err.indexOf(':');
+                out.sendError(id, err.substring(0, sep), err.substring(sep + 1), null);
                 return;
             }
-            if (!HorizonGameProvider.OFFICIAL_NAMESPACE.equals(mappingNs)) {
-                out.sendError(
-                        id,
-                        "protocol_mismatch",
-                        "Expected runtime_mapping_namespace='official', got '" + mappingNs + "'",
-                        null);
-                return;
-            }
-
-            Path bridgeJar = !bridgeJarStr.isBlank()
-                    ? Path.of(bridgeJarStr).toAbsolutePath().normalize()
-                    : HorizonGameProvider.resolveBridgeJar();
-            if (bridgeJar == null || !Files.isRegularFile(bridgeJar)) {
-                out.sendError(id, "boot_failed", "bridge.jar not found: " + bridgeJar, null);
-                return;
-            }
-            assertNotOnAppClassPath(bridgeJar, "bridge.jar");
-            for (Path knotLib : HorizonGameProvider.resolveKnotLibs()) {
-                assertNotOnAppClassPath(knotLib, "knotLib");
-            }
-
-            if (modsDirStr.isBlank()) {
-                out.sendError(id, "boot_failed", "Missing required parameter 'mods_dir'", null);
-                return;
-            }
-            Path modsDir = Path.of(modsDirStr).toAbsolutePath().normalize();
-            if (!Files.isDirectory(modsDir)) {
-                out.sendError(id, "boot_failed", "mods_dir is not a directory: " + modsDir, null);
-                return;
-            }
-
-            Path gameDir = Path.of(gameDirStr).toAbsolutePath().normalize();
-            Files.createDirectories(gameDir);
-
-            System.setProperty("fabric.skipMcProvider", "true");
-            System.setProperty("fabric.runtimeMappingNamespace", mappingNs);
-            System.setProperty("fabric.defaultModDistributionNamespace", mappingNs);
-            System.setProperty("fabric.modsFolder", modsDir.toString());
-            System.setProperty(HorizonGameProvider.PROP_BRIDGE_JAR, bridgeJar.toString());
-            System.setProperty(HorizonGameProvider.PROP_MC_VERSION, mcVersion);
-            System.setProperty("horizon.java.version", Long.toString(javaVersion));
-            System.setProperty(HorizonGameProvider.PROP_GAME_DIR, gameDir.toString());
-
-            Knot knot = new Knot(EnvType.SERVER);
-            ClassLoader loader = knot.init(new String[0]);
-
-            Class<?> loadedHost = loader.loadClass(HOST_CLASS_NAME);
-            if (loadedHost.getClassLoader() != loader) {
-                throw new IllegalStateException(
-                        "FabricHost was loaded by " + loadedHost.getClassLoader() + " instead of KnotClassLoader");
-            }
-
-            Method bootMethod = loadedHost.getMethod("boot", Consumer.class);
-            Method hookMethod = loadedHost.getMethod("callTestHook", String.class);
-            Method stopMethod = loadedHost.getMethod("shutdown", String.class);
 
             String resultJson = (String) bootMethod.invoke(null, eventSink);
-
-            this.knotLoader = loader;
-            this.hostClass = loadedHost;
-            this.callTestHookMethod = hookMethod;
-            this.shutdownMethod = stopMethod;
             this.booted = true;
-
             out.sendOk(id, resultJson);
         } catch (Throwable t) {
             Throwable root = unwrap(t);
             emitFatal(root);
             out.sendError(id, "boot_failed", messageOf(root), null);
         }
+    }
+
+    /**
+     * Validates boot parameters, initializes {@link Knot}, loads {@code FabricHost} inside
+     * {@code KnotClassLoader}, and resolves reflective host methods.
+     *
+     * @return {@code null} on success, or {@code "<code>:<message>"} on validation failure.
+     */
+    private String bootKnot(
+            String mcVersion,
+            long javaVersion,
+            String side,
+            String mappingNs,
+            String modsDirStr,
+            String gameDirStr,
+            String bridgeJarStr) throws Exception {
+        if (!"server".equalsIgnoreCase(side)) {
+            return "boot_failed:Unsupported side for M0 bridge: " + side;
+        }
+        if (!HorizonGameProvider.OFFICIAL_NAMESPACE.equals(mappingNs)) {
+            return "protocol_mismatch:Expected runtime_mapping_namespace='official', got '" + mappingNs + "'";
+        }
+
+        Path bridgeJar = !bridgeJarStr.isBlank()
+                ? Path.of(bridgeJarStr).toAbsolutePath().normalize()
+                : HorizonGameProvider.resolveBridgeJar();
+        if (bridgeJar == null || !Files.isRegularFile(bridgeJar)) {
+            return "boot_failed:bridge.jar not found: " + bridgeJar;
+        }
+        assertNotOnAppClassPath(bridgeJar, "bridge.jar");
+        for (Path knotLib : HorizonGameProvider.resolveKnotLibs()) {
+            assertNotOnAppClassPath(knotLib, "knotLib");
+        }
+
+        if (modsDirStr.isBlank()) {
+            return "boot_failed:Missing required parameter 'mods_dir'";
+        }
+        Path modsDir = Path.of(modsDirStr).toAbsolutePath().normalize();
+        if (!Files.isDirectory(modsDir)) {
+            return "boot_failed:mods_dir is not a directory: " + modsDir;
+        }
+
+        Path gameDir = Path.of(gameDirStr).toAbsolutePath().normalize();
+        Files.createDirectories(gameDir);
+
+        System.setProperty("fabric.skipMcProvider", "true");
+        System.setProperty("fabric.runtimeMappingNamespace", mappingNs);
+        System.setProperty("fabric.defaultModDistributionNamespace", mappingNs);
+        System.setProperty("fabric.modsFolder", modsDir.toString());
+        System.setProperty(HorizonGameProvider.PROP_BRIDGE_JAR, bridgeJar.toString());
+        System.setProperty(HorizonGameProvider.PROP_MC_VERSION, mcVersion);
+        System.setProperty("horizon.java.version", Long.toString(javaVersion));
+        System.setProperty(HorizonGameProvider.PROP_GAME_DIR, gameDir.toString());
+
+        Knot knot = new Knot(EnvType.SERVER);
+        ClassLoader loader = knot.init(new String[0]);
+
+        Class<?> loadedHost = loader.loadClass(HOST_CLASS_NAME);
+        if (loadedHost.getClassLoader() != loader) {
+            throw new IllegalStateException(
+                    "FabricHost was loaded by " + loadedHost.getClassLoader() + " instead of KnotClassLoader");
+        }
+
+        this.knotLoader = loader;
+        this.hostClass = loadedHost;
+        this.bootMethod = loadedHost.getMethod("boot", Consumer.class);
+        this.bootStructuredMethod = loadedHost.getMethod("bootStructured", Consumer.class);
+        this.callTestHookMethod = loadedHost.getMethod("callTestHook", String.class);
+        this.callTestHookRawMethod = loadedHost.getMethod("callTestHookRaw", String.class);
+        this.queryRegistryMethod = loadedHost.getMethod(
+                "queryRegistry", String.class, String.class, int.class, boolean.class);
+        this.shutdownMethod = loadedHost.getMethod("shutdown", String.class);
+        return null;
     }
 
     private void handlePing(long id, Map<String, Object> params) {
@@ -262,6 +493,10 @@ public final class LoaderMain {
     private void emitFatal(Throwable t) {
         StringWriter sw = new StringWriter();
         t.printStackTrace(new PrintWriter(sw));
+        if (out.isProtoMode()) {
+            out.sendProtoEvent(new ProtoIpc.FatalEvent(messageOf(t), sw.toString()));
+            return;
+        }
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("message", messageOf(t));
         params.put("stack", sw.toString());
