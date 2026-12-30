@@ -514,17 +514,20 @@ def run_client(
         player_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, f"OfflinePlayer:{username}")
         conn.send_packet(PKT_LOGIN_SB_HELLO, encode_string(username) + player_uuid.bytes)
 
+        pending_compression = -1
         while True:
             pkt_id, body = conn.recv_packet()
             if pkt_id == PKT_LOGIN_CB_SETUP_COMPRESSION:
-                threshold, _ = decode_varint(body, 0)
-                conn.compression_threshold = threshold
+                # MC 26.4.1 (protocol 779): store threshold now; apply after LoginAcknowledged.
+                pending_compression, _ = decode_varint(body, 0)
             elif pkt_id == PKT_LOGIN_CB_DISCONNECT:
                 reason, _ = decode_string(body, 0, 262_144)
                 result.disconnect_reason = reason
                 return result
             elif pkt_id == PKT_LOGIN_CB_LOGIN_FINISHED:
                 conn.send_packet(PKT_LOGIN_SB_LOGIN_ACKNOWLEDGED)
+                if pending_compression >= 0:
+                    conn.compression_threshold = pending_compression
                 break
             else:
                 raise ProtocolError(f"unexpected login packet id={pkt_id}")
@@ -555,7 +558,17 @@ def run_client(
                 conn.send_packet(PKT_CFG_SB_PONG, struct.pack(">i", ping_id))
             elif pkt_id == PKT_CFG_CB_SELECT_KNOWN_PACKS:
                 conn.send_packet(PKT_CFG_SB_SELECT_KNOWN_PACKS, encode_varint(0))
-            elif pkt_id in (PKT_CFG_CB_REGISTRY_DATA, PKT_CFG_CB_UPDATE_TAGS):
+            elif pkt_id in (
+                6,  # RESET_CHAT
+                PKT_CFG_CB_REGISTRY_DATA,
+                10,  # POST_EFFECTS
+                13,  # UPDATE_ENABLED_FEATURES
+                PKT_CFG_CB_UPDATE_TAGS,
+                16,  # CUSTOM_REPORT_DETAILS
+                17,  # SERVER_LINKS
+                18,  # CLEAR_DIALOG
+                21,  # COMMANDS
+            ):
                 continue
             elif pkt_id == PKT_CFG_CB_DISCONNECT:
                 result.disconnect_reason = decode_nbt_text(body)
@@ -632,14 +645,16 @@ def _run_mock_server(
 
         if compression_threshold >= 0:
             conn.send_packet(PKT_LOGIN_CB_SETUP_COMPRESSION, encode_varint(compression_threshold))
-            conn.compression_threshold = compression_threshold
 
-        # LoginFinished (GameProfile + session uuid + options u8)
+        # LoginFinished (GameProfile + session uuid + options u8) — uncompressed in MC 26.4.1.
         profile = u_bytes + encode_string(name) + encode_varint(0)
-        conn.send_packet(PKT_LOGIN_CB_LOGIN_FINISHED, profile + u_bytes + b"\x00")
+        options = b"\x01" if compression_threshold >= 0 else b"\x00"
+        conn.send_packet(PKT_LOGIN_CB_LOGIN_FINISHED, profile + u_bytes + options)
 
         pkt_id, _ = conn.recv_packet()
         assert pkt_id == PKT_LOGIN_SB_LOGIN_ACKNOWLEDGED
+        if compression_threshold >= 0:
+            conn.compression_threshold = compression_threshold
 
         # Configuration: mirror Fabric server start sequence
         conn.send_packet(
@@ -815,6 +830,11 @@ def main() -> int:
     parser.add_argument("--expect-reject", action="store_true")
     parser.add_argument("--expect-contains", default=None)
     parser.add_argument("--expect-registry", action="append", default=[])
+    parser.add_argument(
+        "--allow-empty-sync",
+        action="store_true",
+        help="allow fabric mode to finish without fabric:registry/sync when server has no synced registries",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -834,14 +854,21 @@ def main() -> int:
     if not res.finished:
         print(f"FAIL: expected FinishConfiguration, got {res}", file=sys.stderr)
         return 1
-    if args.mode == "fabric" and not res.sent_sync_complete:
+    if args.mode == "fabric" and not res.seen_fabric_ping:
+        print(f"FAIL: fabric client never saw 0x00FA_B71C ping probe: {res}", file=sys.stderr)
+        return 1
+    if args.mode == "fabric" and not res.sent_sync_complete and not args.allow_empty_sync:
         print(f"FAIL: fabric client never sent sync complete: {res}", file=sys.stderr)
         return 1
     for reg in args.expect_registry:
         if reg not in res.registries:
             print(f"FAIL: expected registry {reg!r} missing from {sorted(res.registries)}", file=sys.stderr)
             return 1
-    print(f"PASS: mode={args.mode} finished={res.finished} registries={sorted(res.registries)} splits={res.split_chunks_received}")
+    print(
+        f"PASS: mode={args.mode} finished={res.finished} ping={res.seen_fabric_ping} "
+        f"versions={res.common_versions} channels={res.server_channels} "
+        f"registries={sorted(res.registries)} splits={res.split_chunks_received} sync_complete={res.sent_sync_complete}"
+    )
     return 0
 
 

@@ -15,37 +15,57 @@ Fork: `SeanDolan0/FastFabricServer` (`origin`). Never push or PR to `upstream`.
 - [x] Run `horizon-prepare --prepare`, `sounds`, and `--check` for `26.4.1` (11 SHA-1-pinned Linux native JARs overlaid from `.local/mc-linux-libs/`)
 - [x] Add `tools/smoke_dedicated.sh` and verify clean isolated boot (`Done (0.751s)!`) + `stop` exit 0, 0 orphans
 - [x] Add scoped `java/fabric-bridge/` `.java` allowlist to `tools/check_public_tree.py`
-- [x] Scope `tools/check_public_tree.py --pre-push` to new commits (avoid full-history fetches on blob-less clones)
+- [x] Scope `tools/check_public_tree.py --pre-push` to new commits (avoid full-history fetches on blob-less clones; `0.07s`)
 - [x] Add `env.sh.example` and `PROGRESS.md`
 
-## Milestone M0 — Fabric Loader Bridge & Mod Metadata
-- [x] `feat/m0-fabric-mods` (PR #1, `75ed41c8b1`) — pure-Rust `crates/horizon-fabric-mods/` (`fabric.mod.json` schema 1, Fabric version predicates, recursive JiJ ≤ 4, loader classifier, dependency resolver)
-- [x] `feat/m0-java-bridge` (PR #11, `be3778c97f`) — standalone Java 25 `java/fabric-bridge/` (`launcher.jar` on `-cp`, `bridge.jar` unlocked into `KnotClassLoader`, JSON-lines IPC, stdout/stderr redirect, test mod w/ real Mixin + JiJ)
-- [x] `feat/m0-fabric-host` (PR #2, `87649ab367`) — Rust `crates/horizon-fabric/` (runtime manager, JVM sidecar process supervisor, IPC framing/client, clean shutdown)
-- [x] `feat/m0-hooks-trait` (PR #8, `89d30d5f4b`) — neutral `horizon_hooks::fabric::{ExternalSidecar, ConfigHandshakeSession}` extension point
-- [x] `feat/m1-sidecar-adapter` (PR #12, `8bdb3c16cf`) — `horizon_fabric::sidecar::register()` adapter + bounded `reassembled_queue`
-- [x] `feat/m0-wire-and-e2e` — wire headless dedicated server startup/shutdown + automated E2E verification (`tools/e2e_m0_fabric.sh`)
+## Milestone M0 — Fabric Loader Bridge & Mod Metadata (**EXIT GATE GREEN**)
+- [x] PR #1 (`75ed41c8b1`) — `crates/horizon-fabric-mods/` (`fabric.mod.json` schema 1, Fabric version predicates, recursive JiJ ≤ 4, loader classifier, dependency resolver)
+- [x] PR #2 (`87649ab367`) — `crates/horizon-fabric/` runtime cache manager, JSON-lines IPC client, and JVM sidecar host
+- [x] PR #8 (`89d30d5f4b`) — neutral `horizon_hooks::fabric::{ExternalSidecar, ConfigHandshakeSession}` extension point
+- [x] PR #11 (`be3778c97f`) — standalone Java 25 `java/fabric-bridge/` (`launcher.jar` on `-cp`, `bridge.jar` unlocked into `KnotClassLoader`, stdout/stderr redirect, test mod w/ real Mixin + JiJ)
+- [x] PR #12 (`8bdb3c16cf`) — `horizon_fabric::sidecar::register()` adapter + bounded `reassembled_queue`
+- [x] PR #15 (`0e6b8f3028`) — wire Fabric sidecar startup/shutdown into headless dedicated server + `tools/e2e_m0_fabric.sh` (Case A `empty-mods`: `Done (0.875s)!` / 0 JVMs; Case B `test-mod`: `Done (1.032s)!` / banner / `preLaunch`+`main`+`server` / `nested_count=1` / 0 remap cache / 0 orphans; Case C: real Mixin mutation hook `0.28s`)
 
-## Milestone M1 — Fabric Core Hooks & Registry/Networking Plumbings
-- [x] `feat/m1-registry-store` (PR #3, `8f1a9c4f32`) — `RegistryStore`, `RegistryAttributes`, bijective raw IDs, snapshots
-- [x] `feat/m1-protobuf-ipc` (PR #5, `f3efb47928`) — `proto/fabric_bridge.proto`, `prost` framing, re-entrancy guards
-- [x] `feat/m1-mc-facade` (PR #14, `c3591d0943`) — clean-room `official`-named `net.minecraft.*` façade + `fabric-api-base` `2.2.0` test
-- [ ] Lifecycle, command, and event bridge hooks
-- [ ] Mod content overlay integration (`crates/horizon-client/src/mod_content.rs`)
-- [ ] Custom payload limits & codec registration (`announced_channels.rs`)
+## Milestone M1 — Fabric Core Hooks, Registry, Protobuf IPC & 5/5 Core API Modules (**EXIT GATE GREEN**)
+- [x] PR #3 (`8f1a9c4f32`) — `RegistryStore`, `RegistryAttributes`, bijective raw IDs, snapshots (`OPTIONAL` = wire bit `0`)
+- [x] PR #5 (`f3efb47928`) — `proto/fabric_bridge.proto`, `prost` framing (`MAX_FRAME_BYTES = 16 MiB`), re-entrancy guards
+- [x] PR #14 (`c3591d0943`) — clean-room SPDX-tagged `official`-named `net.minecraft.*` façade + real `fabric-api-base 2.2.0`
+- [x] PR #16 (`5040f5e401`) — real `fabric-command-api-v2 4.0.6` (`classTweaker v1 official`, Brigadier mixins, `/modcmd` execution)
+- [x] PR #20 (`47b5f885dd`) — real `fabric-lifecycle-events-v1 4.1.16` (16/16 mixins, `EntityLoadData`, `javac -g` `@Local`, 13/13 lifecycle events)
+- [x] PR #21 (`dc3ce1ec77`) — real `fabric-networking-api-v1 6.4.11` (27/27 mixins, interface injections, `PayloadTypeRegistry`, `ServerPlayNetworking`/`ServerConfigurationNetworking`)
+- [x] PR #22 (`cacc67944b`) — real `fabric-registry-sync-v0 8.1.17` (all **5/5 core Fabric API `0.170.1+26.4.1` modules** green together, `FabricRegistry` injection, `SYNCHRONIZED_REGISTRIES`/`NETWORKABLE_REGISTRIES`, `ffs_m1:ruby` bijection, `RegistryAttributeHolder` `SYNCED`+`OPTIONAL`, zero remap cache)
+- [x] PR #23 (`4d1bae8329`) — zero-dependency Java 25 `ProtoIpc.java` matching `proto/fabric_bridge.proto` byte-for-byte vs `protoc 36.2` on 20/20 `Envelope` variants
 
-## Milestone M2 — Fabric Handshake & Modded Client Compatibility
-- [x] `feat/m2-fabric-wire` (PR #4, `f106f447a2`) — Fabric `26.4.1` wire codecs & `fabric:split` reassembler
-- [x] `feat/m2-handshake-router` (PR #6, `cca5d17320`) — sans-IO config handshake state machine & `PayloadRegistrar`
-- [x] `feat/m2-handshake-queue` (PR #7, `e762aff437`) — FIFO `reassembled_queue` & `PingResponse` tag cleanup
-- [x] `feat/m2-protocol-exempt` (PR #10, `9110b76d38`) — `horizon-protocol` Fabric handshake channel phase/direction/size guards
-- [ ] Config-phase Fabric detection (`minecraft:register`, ping `0xFAB71C`) in `crates/horizon-client/src/lan/conn.rs`
-- [ ] End-to-end Fabric API `0.170.1+26.4.1` server boot & client join verification
+## Milestone M2 — Fabric Handshake & Modded Client Compatibility (**LIVE TCP VERIFIED**)
+- [x] PR #4 (`f106f447a2`) — Fabric `26.4.1` wire codecs & bounded `fabric:split` reassembler (`SAFE_S2C_SPLIT_SIZE = 1 MiB`, `SAFE_C2S_SPLIT_SIZE = 32 KiB - 1`)
+- [x] PR #6 (`cca5d17320`) — sans-IO `FabricHandshakeState` & `PayloadRegistrar`
+- [x] PR #7 (`e762aff437`) — FIFO `reassembled_queue` & `PingResponse` tag cleanup
+- [x] PR #10 (`9110b76d38`) — `horizon-protocol` Fabric handshake channel phase/direction/size guards
+- [x] PR #18 (`5594c9db33`) — zero-dep Python 3 protocol-`779` client `tools/e2e_m2_protocol.py` (5/5 mock self-tests incl. split > `MAX_FRAME` & zlib)
+- [x] PR #24 (`91d335839b`) — live wiring into `crates/horizon-client/src/lan/` (`announced_channels.rs` `8_192`/`128`, `config_payloads.rs`, `conn.rs`)
+- [x] Live TCP E2E (`chore/m2-live-e2e-and-progress`): fixed MC `26.4.1` deferred compression timing (enable after `LoginAcknowledged`) + informational config packet IDs in `tools/e2e_m2_protocol.py`; verified live against rebuilt `target/fast/horizon-client`:
+  - `empty-mods` / `vanilla`: `finished=True ping=False versions=[] channels=[]` (0 JVMs, exit 0, 0 orphans)
+  - `m0-test-mod.jar` / `fabric` (`--allow-empty-sync`): `finished=True ping=True versions=[1] channels=['c:register', 'c:version', 'fabric:registry/sync', 'fabric:registry/sync/complete']` (1 JVM, exit 0, 0 orphans)
+  - `m0-test-mod.jar` / `vanilla`: `finished=True ping=True versions=[1] channels=['c:register', 'c:version', 'fabric:registry/sync', 'fabric:registry/sync/complete']` (1 JVM, exit 0, 0 orphans)
 
-## Milestone M3 — Hardening & Resilience
-- [x] `feat/m3-circuit-breaker` (PR #13, `c830265b48`) — deterministic sidecar restart circuit breaker & backoff policy
+## Milestone M3 — Hardening, Resilience & Benchmarking (In Progress)
+- [x] PR #13 (`c830265b48`) — deterministic sidecar restart circuit breaker (`Closed`/`Open`/`HalfOpen`, sliding window, capped backoff)
+- [x] PR #17 (`e1f836e945`) — `SupervisedHost` crash-restart supervisor composing `FabricHost` + `CircuitBreaker`
+- [x] PR #19 (`47b26cd259`) — zero-dep `tools/bench_mspt_rss.py` startup, process-tree RSS, and shutdown benchmark harness
+- [ ] Populate `FabricSidecar::set_handshake_config` from live `RegistryStore` so live TCP Fabric test receives non-empty `fabric:registry/sync` & rejects vanilla clients on required modded entries
+- [ ] Wire `ProtoIpc` binary control plane into live `FabricHost` / `LoaderMain` runtime path
+- [ ] Remaining Fabric API `0.170.1+26.4.1` modules & real third-party server mod testing (Lithium / FerriteCore / Carpet / etc.)
+- [ ] Live MSPT & multi-player benchmarks vs vanilla / Fabric+Lithium
+
+## Baseline Benchmarks (`tools/bench_mspt_rss.py`, `--repeat 2 --steady-secs 2.0`)
+| Config | Runs | Startup (ms) | Steady RSS (MiB) | Peak RSS (MiB) | Child Procs | Shutdown (ms) | Orphans |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Horizon (empty mods/) | 2 | 888.3 | 439.1 | 522.0 | 0 | 114.1 | 0 |
+| Horizon (+ M0 Fabric test mod) | 2 | 1048.6 | 524.6 | 645.6 | 1 | 138.8 | 0 |
+
+**Sidecar JVM delta (median):** startup **+160.3 ms**, steady RSS **+85.5 MiB**, peak RSS **+123.6 MiB**, shutdown **+24.7 ms**.
 
 ## Repository Guardrails Confirmed @ `50d13cbc`
 - **Layers (`tools/layers.json`):** `horizon-client` is `engine` (cannot depend on `platform`/`horizon`). `horizon-game` is `platform` (may depend on `engine` + `platform`). `horizon-server` is `horizon` (may depend on `platform` + `horizon` only). Put `horizon-fabric-mods` and `horizon-fabric` in `platform`.
 - **Addresses (`tools/addresses.json`):** `meta.fabricmc.net` and `maven.fabricmc.net` are not in `homes` or `vanilla` (`meta.fabricmc.net` is legacy-allowed only in `launcher/src/loaders.rs`). Keep Fabric download URLs configurable in `platform` crates.
-- **Public tree (`tools/check_public_tree.py`):** `.jar`, `.class`, `.jfr`, `.hprof`, `.local/`, and Mojang files remain strictly banned. Only original `java/fabric-bridge/**/*.java` (excluding `/net/minecraft/` and `/com/mojang/`) are allowlisted.
+- **Public tree (`tools/check_public_tree.py`):** `.jar`, `.class`, `.jfr`, `.hprof`, `.local/`, `/com/mojang/`, and Mojang files remain strictly banned. Only original `java/fabric-bridge/**/*.java` (with `/net/minecraft/` allowed strictly under clean-room `java/fabric-bridge/facade/net/minecraft/`) are allowlisted.
