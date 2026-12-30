@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.network.codec;
 
+import com.mojang.datafixers.util.Function3;
 import com.mojang.datafixers.util.Function4;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -17,6 +18,21 @@ public interface StreamCodec<B, V> extends StreamDecoder<B, V>, StreamEncoder<B,
 
     default <O> StreamCodec<B, O> apply(CodecOperation<B, V, O> operation) {
         return operation.apply(this);
+    }
+
+    default <O> StreamCodec<B, O> map(Function<? super V, ? extends O> to, Function<? super O, ? extends V> from) {
+        StreamCodec<B, V> self = this;
+        return new StreamCodec<>() {
+            @Override
+            public O decode(B buf) {
+                return to.apply(self.decode(buf));
+            }
+
+            @Override
+            public void encode(B buf, O value) {
+                self.encode(buf, from.apply(value));
+            }
+        };
     }
 
     @SuppressWarnings("unchecked")
@@ -83,6 +99,32 @@ public interface StreamCodec<B, V> extends StreamDecoder<B, V>, StreamEncoder<B,
             public void encode(B buf, C value) {
                 codec1.encode(buf, getter1.apply(value));
                 codec2.encode(buf, getter2.apply(value));
+            }
+        };
+    }
+
+    static <B, C, T1, T2, T3> StreamCodec<B, C> composite(
+            StreamCodec<? super B, T1> codec1,
+            Function<C, T1> getter1,
+            StreamCodec<? super B, T2> codec2,
+            Function<C, T2> getter2,
+            StreamCodec<? super B, T3> codec3,
+            Function<C, T3> getter3,
+            Function3<T1, T2, T3, C> factory) {
+        return new StreamCodec<>() {
+            @Override
+            public C decode(B buf) {
+                T1 v1 = codec1.decode(buf);
+                T2 v2 = codec2.decode(buf);
+                T3 v3 = codec3.decode(buf);
+                return factory.apply(v1, v2, v3);
+            }
+
+            @Override
+            public void encode(B buf, C value) {
+                codec1.encode(buf, getter1.apply(value));
+                codec2.encode(buf, getter2.apply(value));
+                codec3.encode(buf, getter3.apply(value));
             }
         };
     }
