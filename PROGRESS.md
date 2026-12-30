@@ -48,22 +48,40 @@ Fork: `SeanDolan0/FastFabricServer` (`origin`). Never push or PR to `upstream`.
   - `m0-test-mod.jar` / `fabric` (`--allow-empty-sync`): `finished=True ping=True versions=[1] channels=['c:register', 'c:version', 'fabric:registry/sync', 'fabric:registry/sync/complete']` (1 JVM, exit 0, 0 orphans)
   - `m0-test-mod.jar` / `vanilla`: `finished=True ping=True versions=[1] channels=['c:register', 'c:version', 'fabric:registry/sync', 'fabric:registry/sync/complete']` (1 JVM, exit 0, 0 orphans)
 
-## Milestone M3 — Hardening, Resilience & Benchmarking (In Progress)
+## Milestone M3 — Hardening, Protobuf Live IPC, Batch Ring, Fabric API Expansion & Benchmarking
 - [x] PR #13 (`c830265b48`) — deterministic sidecar restart circuit breaker (`Closed`/`Open`/`HalfOpen`, sliding window, capped backoff)
 - [x] PR #17 (`e1f836e945`) — `SupervisedHost` crash-restart supervisor composing `FabricHost` + `CircuitBreaker`
 - [x] PR #19 (`47b26cd259`) — zero-dep `tools/bench_mspt_rss.py` startup, process-tree RSS, and shutdown benchmark harness
-- [ ] Populate `FabricSidecar::set_handshake_config` from live `RegistryStore` so live TCP Fabric test receives non-empty `fabric:registry/sync` & rejects vanilla clients on required modded entries
-- [ ] Wire `ProtoIpc` binary control plane into live `FabricHost` / `LoaderMain` runtime path
-- [ ] Remaining Fabric API `0.170.1+26.4.1` modules & real third-party server mod testing (Lithium / FerriteCore / Carpet / etc.)
+- [x] PR #25 (`5378fa515d`) — fix MC `26.4.1` deferred compression & informational config packets in `tools/e2e_m2_protocol.py` + live TCP verification
+- [x] PR #26 (`52ef5cb4a0`) — `crates/horizon-fabric-mods/src/report.rs` Mixin/classTweaker compatibility analyzer
+- [x] PR #27 (`4885b288fc`) — Java 25 `-Dhorizon.fabric.ipc=proto` binary Protobuf mode & live `RegistryQueryRequest` handler
+- [x] PR #28 (`169e9267ee`) — Rust `IpcTransport::{Json,Proto}`, `ProtoIpcClient`, `FabricHost::query_registries`, `FFS_FABRIC_IPC=proto|json`
+- [x] PR #29 (`d61cec5a96`) — Panama FFM-compatible binary SPSC `FFSRING1` batch ring buffer (`crates/horizon-fabric/src/batch_ring.rs`)
+- [x] PR #30 (`c017290418`) — zero-dep `horizon-fabric-compat` CLI binary
+- [x] PR #31 (`52751c217f`) — forward `FFS_FABRIC_EXTRA_CP`/`FFS_FABRIC_KNOT_LIBS` + live Rust↔Java 25 Protobuf registry E2E test
+- [x] PR #32 (`3601c146bc`) — file-backed `FFSRING1` `RingFile` + real cross-process Rust↔Java 25 Panama FFM `MemorySegment` interop test
+- [x] PR #33 (`59b8add5bf`) — Fabric API `0.170.1+26.4.1` Batch 1 (**11/38 server modules green**)
+- [x] PR #34 (`adbec11536`) — Fabric API `0.170.1+26.4.1` Batch 2 (**14/38 server modules green**)
+- [x] PR #35 (`3c191d86fd`) — keystone `fabric-resource-loader-v1`/`v0` (**16/38 server modules green**, unblocking 6+ downstream modules)
+- [x] Live `FFS_FABRIC_IPC=proto` TCP Proof (`chore/m3-live-proto-tcp-and-progress`) against rebuilt `target/fast/horizon-client` (251M) — **5/5 PASSED** (13s, all exit 0, 0 orphans):
+  1. `empty-mods` / `vanilla`: `finished=True ping=False versions=[] channels=[]` (0 JVMs)
+  2. `m0-test-mod` / `fabric` (`--allow-empty-sync`): `finished=True ping=True versions=[1] channels=['c:register', 'c:version', 'fabric:registry/sync', 'fabric:registry/sync/complete']` (1 JVM)
+  3. `m0-test-mod` / `vanilla`: `finished=True ping=True versions=[1] channels=[...]` (1 JVM)
+  4. 5 core Fabric API modules + non-`OPTIONAL` `ffs_m1:ruby_req` / `vanilla`: **`rejected as expected (this server requires Fabric mods for registries: minecraft:item)`** over real TCP!
+  5. 5 core Fabric API modules + non-`OPTIONAL` `ffs_m1:ruby_req` / `fabric`: **`finished=True ping=True versions=[1] channels=[...] registries=['minecraft:item'] splits=0 sync_complete=True`** over real TCP!
+- [ ] Fabric API `0.170.1+26.4.1` Batch 3+ (`advancement-api-v1`, `creative-tab-api-v1`, `loot-api-v3`, `tag-api-v1` → 20+/38 server modules)
+- [ ] Real third-party server mod testing (Lithium / FerriteCore / Carpet / etc.)
 - [ ] Live MSPT & multi-player benchmarks vs vanilla / Fabric+Lithium
 
-## Baseline Benchmarks (`tools/bench_mspt_rss.py`, `--repeat 2 --steady-secs 2.0`)
+## Apples-to-Apples Baseline Benchmarks (`tools/bench_mspt_rss.py`, `--repeat 2 --steady-secs 3.0`)
 | Config | Runs | Startup (ms) | Steady RSS (MiB) | Peak RSS (MiB) | Child Procs | Shutdown (ms) | Orphans |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Horizon (empty mods/) | 2 | 888.3 | 439.1 | 522.0 | 0 | 114.1 | 0 |
-| Horizon (+ M0 Fabric test mod) | 2 | 1048.6 | 524.6 | 645.6 | 1 | 138.8 | 0 |
+| Horizon (empty mods/) | 2 | 912.8 | 401.0 | 497.7 | 0 | 113.7 | 0 |
+| Horizon (+ M0 Fabric test mod) | 2 | 1126.0 | 508.8 | 589.2 | 1 | 139.1 | 0 |
+| Vanilla 26.4.1 server.jar | 2 | 7704.9 | 966.0 | 991.7 | 1 | 465.1 | 0 |
 
-**Sidecar JVM delta (median):** startup **+160.3 ms**, steady RSS **+85.5 MiB**, peak RSS **+123.6 MiB**, shutdown **+24.7 ms**.
+- **Horizon (+ Fabric JVM) vs Vanilla `26.4.1`:** **6.8× faster startup** (`1126.0` vs `7704.9 ms`), **47.3% lower steady RSS** (`508.8` vs `966.0 MiB`), **40.6% lower peak RSS** (`589.2` vs `991.7 MiB`), **3.3× faster shutdown** (`139.1` vs `465.1 ms`).
+- **Sidecar JVM delta (median):** startup **+213.2 ms**, steady RSS **+107.8 MiB**, peak RSS **+91.5 MiB**, shutdown **+25.4 ms**.
 
 ## Repository Guardrails Confirmed @ `50d13cbc`
 - **Layers (`tools/layers.json`):** `horizon-client` is `engine` (cannot depend on `platform`/`horizon`). `horizon-game` is `platform` (may depend on `engine` + `platform`). `horizon-server` is `horizon` (may depend on `platform` + `horizon` only). Put `horizon-fabric-mods` and `horizon-fabric` in `platform`.
