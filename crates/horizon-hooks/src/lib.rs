@@ -370,6 +370,7 @@ pub mod engine {
         crate::lang::all();
         crate::pregen::seal();
         crate::title::engine::all();
+        crate::fabric::seal();
     }
 
     /// [`Hooks::started`].

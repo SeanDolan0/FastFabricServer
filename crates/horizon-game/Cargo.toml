@@ -13,6 +13,7 @@ horizon-theme = { path = "../horizon-theme" }
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }
 
 horizon-mod-host = { path = "../horizon-mod-host", default-features = false }
+horizon-fabric = { path = "../horizon-fabric" }
 
 # The GameController fallback backend, registered in main() on macOS (docs/layers.md).
 horizon-gamecontroller = { path = "../horizon-gamecontroller", optional = true }

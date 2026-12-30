@@ -62,6 +62,11 @@ pub fn register(sidecar: &'static dyn ExternalSidecar) -> Result<(), TooLate> {
     SIDECARS.register(sidecar)
 }
 
+/// Seal the registered sidecars list so later registrations return [`TooLate`].
+pub fn seal() {
+    let _ = SIDECARS.all();
+}
+
 /// Start every registered sidecar in registration order. No-op when none are registered.
 pub fn start(mods_dir: &Path, game_dir: &Path, mc_version: &str) -> Result<(), String> {
     for sidecar in SIDECARS.all() {
