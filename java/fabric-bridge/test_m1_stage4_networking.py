@@ -45,6 +45,7 @@ def find_libs() -> tuple[list[Path], Path]:
         "com/mojang/logging/1.7.12/logging-1.7.12.jar",
         "com/google/guava/guava/33.8.0-jre/guava-33.8.0-jre.jar",
         "com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar",
+        "com/google/code/gson/gson/2.15.0/gson-2.15.0.jar",
         "it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar",
         "io/netty/netty-buffer/4.2.19.Final/netty-buffer-4.2.19.Final.jar",
         "io/netty/netty-codec-base/4.2.19.Final/netty-codec-base-4.2.19.Final.jar",

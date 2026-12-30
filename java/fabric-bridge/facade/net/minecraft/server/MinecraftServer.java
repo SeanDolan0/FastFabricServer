@@ -25,6 +25,7 @@ import net.minecraft.server.packs.resources.CloseableResourceManager;
 import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
 import net.minecraft.world.level.storage.LevelResource;
@@ -146,6 +147,21 @@ public class MinecraftServer {
 
     public ChatDecorator getChatDecorator() {
         return ChatDecorator.PLAIN;
+    }
+
+    public static WorldDataConfiguration configurePackRepository(
+            PackRepository packRepository,
+            WorldDataConfiguration dataConfig,
+            boolean safeMode,
+            boolean initMode) {
+        packRepository.reload();
+        List<String> disabled = dataConfig.dataPacks().getDisabled();
+        for (String id : packRepository.getAvailableIds()) {
+            if (!disabled.contains(id)) {
+                packRepository.addPack(id);
+            }
+        }
+        return dataConfig;
     }
 
     public void runServer() {

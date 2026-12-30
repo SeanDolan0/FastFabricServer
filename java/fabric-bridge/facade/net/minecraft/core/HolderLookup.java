@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.core;
 
+import java.util.Optional;
 import java.util.stream.Stream;
 import net.minecraft.resources.ResourceKey;
 
@@ -12,5 +13,9 @@ public interface HolderLookup<T> extends HolderGetter<T> {
         ResourceKey<? extends Registry<? extends T>> key();
 
         Stream<ResourceKey<T>> listElementIds();
+    }
+
+    interface Provider {
+        <T> Optional<RegistryLookup<T>> lookup(ResourceKey<? extends Registry<? extends T>> key);
     }
 }
