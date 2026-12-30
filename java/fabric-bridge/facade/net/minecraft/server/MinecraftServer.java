@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.ChatDecorator;
 import net.minecraft.network.protocol.status.ServerStatus;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -141,6 +142,10 @@ public class MinecraftServer {
 
     public ServerStatus buildServerStatus() {
         return new ServerStatus(serverVersion);
+    }
+
+    public ChatDecorator getChatDecorator() {
+        return ChatDecorator.PLAIN;
     }
 
     public void runServer() {

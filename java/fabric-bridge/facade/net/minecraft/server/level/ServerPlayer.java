@@ -3,6 +3,7 @@ package net.minecraft.server.level;
 
 import java.util.Objects;
 import java.util.UUID;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -42,5 +43,9 @@ public class ServerPlayer {
 
     public String getScoreboardName() {
         return name;
+    }
+
+    public CommandSourceStack createCommandSourceStack() {
+        return new CommandSourceStack(server, level, this, getDisplayName());
     }
 }

@@ -25,6 +25,10 @@ public class BuiltinRegistryBuilder {
 
     <T extends Registry<?>> void validate(T reg) {}
 
+    public Registry<? extends Registry<?>> build() {
+        return registry;
+    }
+
     public void bootStrap() {
         createContents();
         freeze();

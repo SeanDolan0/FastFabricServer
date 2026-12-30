@@ -26,4 +26,22 @@ public class BlockPos {
     public int getZ() {
         return z;
     }
+
+    public BlockPos immutable() {
+        return this;
+    }
+
+    public static BlockPos containing(Position pos) {
+        return new BlockPos((int) Math.floor(pos.x()), (int) Math.floor(pos.y()), (int) Math.floor(pos.z()));
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        return obj instanceof BlockPos other && x == other.x && y == other.y && z == other.z;
+    }
+
+    @Override
+    public int hashCode() {
+        return (x * 31 + y) * 31 + z;
+    }
 }

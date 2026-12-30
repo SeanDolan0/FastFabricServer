@@ -21,6 +21,7 @@ public class ServerLevel extends Level implements Closeable {
         this.server = server;
     }
 
+    @Override
     public MinecraftServer getServer() {
         return server;
     }
