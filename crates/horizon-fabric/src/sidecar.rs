@@ -11,13 +11,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use horizon_hooks::TooLate;
 use horizon_hooks::fabric::{ConfigHandshakeAction, ConfigHandshakeSession, ExternalSidecar};
 
+use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, RestartDecision};
 use crate::handshake::{FabricHandshakeConfig, FabricHandshakeState, HandshakeAction};
 use crate::host::{FabricHost, HostConfig, IpcTransport, handshake_config_from_registry_responses};
 use crate::ipc::BridgeEvent;
+use crate::supervised::HealthSnapshot;
 use crate::wire::COMMON_VERSION_SUPPORTED;
 
 const LAUNCHER_JAR: &str = "launcher.jar";
@@ -103,11 +106,39 @@ impl FabricSidecarOptions {
     }
 }
 
-/// Process-level [`ExternalSidecar`] wrapping [`FabricHost`] and [`FabricHandshakeConfig`].
+struct SidecarHealthState {
+    breaker: CircuitBreaker,
+    started_at: Option<Instant>,
+    has_started_once: bool,
+    intentionally_stopped: bool,
+    restart_count: u64,
+    last_error: Option<String>,
+}
+
+impl SidecarHealthState {
+    fn new(config: CircuitBreakerConfig) -> Result<Self, &'static str> {
+        Ok(Self {
+            breaker: CircuitBreaker::new(config)?,
+            started_at: None,
+            has_started_once: false,
+            intentionally_stopped: false,
+            restart_count: 0,
+            last_error: None,
+        })
+    }
+
+    fn default_state() -> Self {
+        Self::new(CircuitBreakerConfig::default()).expect("default circuit breaker config valid")
+    }
+}
+
+/// Process-level [`ExternalSidecar`] wrapping [`FabricHost`], [`FabricHandshakeConfig`], and a
+/// [`CircuitBreaker`] tracking unexpected sidecar exits.
 pub struct FabricSidecar {
     options: Mutex<Option<FabricSidecarOptions>>,
     handshake_config: Mutex<Option<FabricHandshakeConfig>>,
     host: Mutex<Option<FabricHost>>,
+    health: Mutex<Option<SidecarHealthState>>,
 }
 
 impl Default for FabricSidecar {
@@ -123,12 +154,23 @@ impl FabricSidecar {
             options: Mutex::new(None),
             handshake_config: Mutex::new(None),
             host: Mutex::new(None),
+            health: Mutex::new(None),
         }
     }
 
     /// Override environment-derived sidecar launch options before [`ExternalSidecar::start`].
     pub fn configure(&self, options: FabricSidecarOptions) {
         *self.options.lock().unwrap_or_else(PoisonError::into_inner) = Some(options);
+    }
+
+    /// Override the [`CircuitBreakerConfig`] used for restart budgeting and health snapshots.
+    pub fn configure_circuit_breaker(
+        &self,
+        config: CircuitBreakerConfig,
+    ) -> Result<(), &'static str> {
+        let state = SidecarHealthState::new(config)?;
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+        Ok(())
     }
 
     /// Set the configuration-phase handshake settings used for connecting clients.
@@ -146,6 +188,84 @@ impl FabricSidecar {
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
     }
+
+    /// Capture a point-in-time [`HealthSnapshot`] using the current wall clock.
+    pub fn health(&self) -> HealthSnapshot {
+        self.health_at(Instant::now())
+    }
+
+    /// Capture a deterministic [`HealthSnapshot`] evaluated at `now`.
+    pub fn health_at(&self, now: Instant) -> HealthSnapshot {
+        let running = self.is_running();
+        let mut guard = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = guard.get_or_insert_with(SidecarHealthState::default_state);
+        HealthSnapshot {
+            state: state.breaker.state(),
+            running,
+            restart_count: state.restart_count,
+            crashes_in_window: state.breaker.crashes_in_window(now),
+            intentionally_stopped: state.intentionally_stopped,
+            last_error: state.last_error.clone(),
+            uptime: state.started_at.map(|t| now.saturating_duration_since(t)),
+        }
+    }
+
+    /// Evaluate the restart circuit breaker at the current wall clock.
+    pub fn check_restart_budget(&self) -> RestartDecision {
+        self.check_restart_budget_at(Instant::now())
+    }
+
+    /// Evaluate the restart circuit breaker deterministically at `now`.
+    pub fn check_restart_budget_at(&self, now: Instant) -> RestartDecision {
+        let mut guard = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = guard.get_or_insert_with(SidecarHealthState::default_state);
+        state.breaker.can_start(now)
+    }
+
+    /// Record an unexpected sidecar exit, clean up any active handle, and return the resulting
+    /// [`RestartDecision`].
+    pub fn record_unexpected_exit(&self, error: impl Into<String>) -> RestartDecision {
+        self.record_unexpected_exit_at(Instant::now(), error)
+    }
+
+    /// Record an unexpected sidecar exit deterministically at `now`.
+    pub fn record_unexpected_exit_at(
+        &self,
+        now: Instant,
+        error: impl Into<String>,
+    ) -> RestartDecision {
+        let previous = self
+            .host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut host) = previous {
+            let _ = host.shutdown("crash_cleanup");
+        }
+        let mut guard = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = guard.get_or_insert_with(SidecarHealthState::default_state);
+        state.started_at = None;
+        state.last_error = Some(error.into());
+        state.breaker.record_crash(now)
+    }
+
+    /// Mark the running sidecar healthy, clearing prior crash history and closing any half-open
+    /// probe.
+    pub fn confirm_healthy(&self) {
+        let mut guard = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = guard.get_or_insert_with(SidecarHealthState::default_state);
+        state.breaker.record_healthy();
+        state.last_error = None;
+    }
+
+    /// Current circuit state without mutating history.
+    pub fn circuit_state(&self) -> CircuitState {
+        let mut guard = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get_or_insert_with(SidecarHealthState::default_state)
+            .breaker
+            .state()
+    }
 }
 
 impl ExternalSidecar for FabricSidecar {
@@ -153,6 +273,21 @@ impl ExternalSidecar for FabricSidecar {
         // Fast path: zero JVM spawned when mods/ is missing, empty, or holds no Fabric JARs.
         if !FabricHost::should_spawn(mods_dir) {
             return Ok(());
+        }
+
+        let now = Instant::now();
+        match self.check_restart_budget_at(now) {
+            RestartDecision::AllowRestart { .. } => {}
+            RestartDecision::TripOpen {
+                cooldown_remaining, ..
+            } => {
+                return Err(format!(
+                    "Fabric sidecar circuit breaker open (retry in {cooldown_remaining:?})"
+                ));
+            }
+            RestartDecision::Refuse { reason } => {
+                return Err(format!("Fabric sidecar restart refused: {reason}"));
+            }
         }
 
         let opts = self
@@ -215,7 +350,14 @@ impl ExternalSidecar for FabricSidecar {
             BridgeEvent::Ready(_) | BridgeEvent::Unknown { .. } => {}
         }));
 
-        let host = FabricHost::start(config).map_err(|e| e.to_string())?;
+        let host = match FabricHost::start(config) {
+            Ok(host) => host,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = self.record_unexpected_exit_at(now, msg.clone());
+                return Err(msg);
+            }
+        };
         let boot = host.boot_result();
         eprintln!(
             "[Fabric] booted Minecraft {} with Fabric Loader {} ({} mod(s), {} entrypoint(s), ipc={:?})",
@@ -261,6 +403,14 @@ impl ExternalSidecar for FabricSidecar {
             drop(slot);
             let _ = previous.shutdown("replaced by new start");
         }
+        let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = health.get_or_insert_with(SidecarHealthState::default_state);
+        if state.has_started_once {
+            state.restart_count += 1;
+        }
+        state.has_started_once = true;
+        state.intentionally_stopped = false;
+        state.started_at = Some(now);
         Ok(())
     }
 
@@ -273,6 +423,11 @@ impl ExternalSidecar for FabricSidecar {
         if let Some(mut host) = host {
             let _ = host.shutdown(reason);
         }
+        let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = health.get_or_insert_with(SidecarHealthState::default_state);
+        state.started_at = None;
+        state.intentionally_stopped = true;
+        state.breaker.record_clean_shutdown();
     }
 
     fn new_config_handshake(&self) -> Option<Box<dyn ConfigHandshakeSession>> {
@@ -479,5 +634,82 @@ mod tests {
         assert_eq!(parse_ipc_transport(Some("json")), IpcTransport::Json);
         assert_eq!(parse_ipc_transport(Some("proto")), IpcTransport::Proto);
         assert_eq!(parse_ipc_transport(Some("PROTO")), IpcTransport::Proto);
+    }
+
+    #[test]
+    fn health_and_circuit_breaker_track_crashes_cooldown_and_clean_stop() {
+        use crate::circuit_breaker::RefuseReason;
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let sidecar = FabricSidecar::new();
+        sidecar
+            .configure_circuit_breaker(CircuitBreakerConfig {
+                max_crashes_in_window: 2,
+                crash_window: Duration::from_secs(60),
+                base_backoff: Duration::from_secs(2),
+                max_backoff: Duration::from_secs(10),
+                open_cooldown: Duration::from_secs(30),
+                max_half_open_probes: 1,
+            })
+            .unwrap();
+
+        let h0 = sidecar.health_at(t0);
+        assert_eq!(h0.state, CircuitState::Closed);
+        assert!(!h0.running);
+        assert_eq!(h0.crashes_in_window, 0);
+        assert_eq!(h0.last_error, None);
+
+        // First unexpected exit allows restart after 2s backoff.
+        assert_eq!(
+            sidecar.record_unexpected_exit_at(t0 + Duration::from_secs(1), "boom 1"),
+            RestartDecision::AllowRestart {
+                delay: Duration::from_secs(2),
+                attempt: 1,
+            }
+        );
+        let h1 = sidecar.health_at(t0 + Duration::from_secs(2));
+        assert_eq!(h1.crashes_in_window, 1);
+        assert_eq!(h1.last_error.as_deref(), Some("boom 1"));
+
+        // Second crash trips circuit open.
+        assert_eq!(
+            sidecar.record_unexpected_exit_at(t0 + Duration::from_secs(3), "boom 2"),
+            RestartDecision::TripOpen {
+                cooldown_remaining: Duration::from_secs(30),
+                crashes_in_window: 2,
+            }
+        );
+        assert_eq!(
+            sidecar.check_restart_budget_at(t0 + Duration::from_secs(13)),
+            RestartDecision::Refuse {
+                reason: RefuseReason::OpenCooldown {
+                    remaining: Duration::from_secs(20),
+                },
+            }
+        );
+
+        // Cooldown expires -> HalfOpen probe allowed -> confirm_healthy closes & clears.
+        assert_eq!(
+            sidecar.check_restart_budget_at(t0 + Duration::from_secs(33)),
+            RestartDecision::AllowRestart {
+                delay: Duration::ZERO,
+                attempt: 1,
+            }
+        );
+        assert_eq!(sidecar.circuit_state(), CircuitState::HalfOpen);
+        sidecar.confirm_healthy();
+        let h_ok = sidecar.health_at(t0 + Duration::from_secs(34));
+        assert_eq!(h_ok.state, CircuitState::Closed);
+        assert_eq!(h_ok.crashes_in_window, 0);
+        assert_eq!(h_ok.last_error, None);
+
+        // Intentional stop never trips breaker and resets crash history.
+        let _ = sidecar.record_unexpected_exit_at(t0 + Duration::from_secs(35), "blip");
+        sidecar.stop("server stopping");
+        let h_stop = sidecar.health_at(t0 + Duration::from_secs(36));
+        assert!(h_stop.intentionally_stopped);
+        assert_eq!(h_stop.state, CircuitState::Closed);
+        assert_eq!(h_stop.crashes_in_window, 0);
     }
 }
