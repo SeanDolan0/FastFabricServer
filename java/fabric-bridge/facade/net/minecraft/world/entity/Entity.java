@@ -3,7 +3,9 @@ package net.minecraft.world.entity;
 
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Util;
+import net.minecraft.util.debug.DebugValueSource;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.phys.Vec3;
@@ -15,7 +17,7 @@ import net.minecraft.world.phys.Vec3;
  * onto this class at load time inside KnotClassLoader.
  * {@code fabric-permission-api-v1}'s classtweaker injects {@code PermissionContextOwner}.
  */
-public class Entity implements EntityAccess {
+public class Entity implements EntityAccess, DebugValueSource {
     private final EntityType<?> type;
     private final Level level;
     private UUID uuid = Util.NIL_UUID;
@@ -52,4 +54,7 @@ public class Entity implements EntityAccess {
     public BlockPos blockPosition() {
         return BlockPos.containing(position());
     }
+
+    @Override
+    public void registerDebugValues(ServerLevel level, DebugValueSource.Registration registration) {}
 }
