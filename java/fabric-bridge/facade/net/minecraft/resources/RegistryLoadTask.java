@@ -17,8 +17,8 @@ public class RegistryLoadTask<T> {
         this.registry = registry;
     }
 
-    public static final class PendingRegistration {
-        private PendingRegistration() {}
+    public static final class PendingRegistration<T> {
+        public PendingRegistration() {}
 
         public static <T> Either<T, Exception> loadFromResource(
                 Decoder<T> decoder,

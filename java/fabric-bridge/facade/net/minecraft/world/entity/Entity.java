@@ -3,11 +3,14 @@ package net.minecraft.world.entity;
 
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Util;
 import net.minecraft.util.debug.DebugValueSource;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.phys.Vec3;
 
@@ -58,6 +61,11 @@ public class Entity implements EntityAccess, DebugValueSource {
 
     public ItemStack getPickResult() {
         return ItemStack.EMPTY;
+    }
+
+    protected void spawnSprintParticle() {
+        BlockPos pos = blockPosition();
+        new BlockParticleOption(null, new BlockState(new Block()));
     }
 
     @Override

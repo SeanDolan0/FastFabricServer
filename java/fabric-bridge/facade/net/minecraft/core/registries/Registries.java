@@ -5,6 +5,7 @@ import net.minecraft.advancements.Advancement;
 import net.minecraft.core.Registry;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.storage.loot.LootTable;
@@ -17,6 +18,7 @@ public class Registries {
     public static final ResourceKey<Registry<Object>> BIOME = createRegistryKey("worldgen/biome");
     public static final ResourceKey<Registry<DimensionType>> DIMENSION_TYPE = createRegistryKey("dimension_type");
     public static final ResourceKey<Registry<Object>> ENCHANTMENT = createRegistryKey("enchantment");
+    public static final ResourceKey<Registry<Item>> ITEM = createRegistryKey("item");
     public static final ResourceKey<Registry<LevelStem>> LEVEL_STEM = createRegistryKey("dimension");
     public static final ResourceKey<Registry<LootTable>> LOOT_TABLE = createRegistryKey("loot_table");
 

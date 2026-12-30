@@ -5,6 +5,8 @@ import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.UUID;
 import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -14,6 +16,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.server.level.ServerPlayer}.
@@ -59,6 +62,11 @@ public class ServerPlayer extends Player {
     }
 
     public void closeContainer() {}
+
+    @Override
+    protected void checkFallDamage(boolean onGround, BlockState state, BlockPos pos) {
+        new BlockParticleOption(null, state);
+    }
 
     public ItemStack getItemInHand(InteractionHand hand) {
         return ItemStack.EMPTY;
