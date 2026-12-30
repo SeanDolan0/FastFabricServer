@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.resources;
 
+import com.mojang.serialization.Codec;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,6 +21,10 @@ public class ResourceKey<T> {
     private ResourceKey(Identifier registryName, Identifier identifier) {
         this.registryName = registryName;
         this.identifier = identifier;
+    }
+
+    public static <T> Codec<ResourceKey<T>> codec(ResourceKey<? extends Registry<T>> registryKey) {
+        return Identifier.CODEC.xmap(id -> create(registryKey, id), ResourceKey::identifier);
     }
 
     public static <T> ResourceKey<T> create(

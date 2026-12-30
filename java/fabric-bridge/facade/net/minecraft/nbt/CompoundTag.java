@@ -36,5 +36,33 @@ public class CompoundTag implements Tag {
         return tags.keySet();
     }
 
+    public boolean contains(String key) {
+        return tags.containsKey(key);
+    }
+
+    public void putByteArray(String key, byte[] value) {
+        tags.put(key, new ByteArrayTag(value == null ? new byte[0] : value.clone()));
+    }
+
+    public Optional<byte[]> getByteArray(String key) {
+        return tags.get(key) instanceof ByteArrayTag b
+                ? Optional.of(b.value().clone())
+                : Optional.empty();
+    }
+
+    public void putLongArray(String key, long[] value) {
+        tags.put(key, new LongArrayTag(value == null ? new long[0] : value.clone()));
+    }
+
+    public Optional<long[]> getLongArray(String key) {
+        return tags.get(key) instanceof LongArrayTag l
+                ? Optional.of(l.value().clone())
+                : Optional.empty();
+    }
+
     private record IntTag(int value) implements Tag {}
+
+    private record ByteArrayTag(byte[] value) implements Tag {}
+
+    private record LongArrayTag(long[] value) implements Tag {}
 }

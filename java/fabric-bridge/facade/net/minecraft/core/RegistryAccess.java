@@ -29,9 +29,13 @@ public interface RegistryAccess {
 
     interface Frozen extends RegistryAccess {}
 
+    class ImmutableRegistryAccess implements Frozen {
+        public ImmutableRegistryAccess() {}
+    }
+
     record RegistryEntry<T>(ResourceKey<? extends Registry<T>> key, Registry<T> value) {}
 
     static Frozen empty() {
-        return new Frozen() {};
+        return new ImmutableRegistryAccess();
     }
 }
