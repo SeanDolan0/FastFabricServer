@@ -163,7 +163,10 @@ public final class LoaderMain {
                 out.sendError(id, "boot_failed", "bridge.jar not found: " + bridgeJar, null);
                 return;
             }
-            assertBridgeNotOnAppClassPath(bridgeJar);
+            assertNotOnAppClassPath(bridgeJar, "bridge.jar");
+            for (Path knotLib : HorizonGameProvider.resolveKnotLibs()) {
+                assertNotOnAppClassPath(knotLib, "knotLib");
+            }
 
             if (modsDirStr.isBlank()) {
                 out.sendError(id, "boot_failed", "Missing required parameter 'mods_dir'", null);
@@ -265,8 +268,8 @@ public final class LoaderMain {
         out.sendEvent("fatal", params);
     }
 
-    private static void assertBridgeNotOnAppClassPath(Path bridgeJar) throws IOException {
-        Path bridgeReal = bridgeJar.toRealPath();
+    private static void assertNotOnAppClassPath(Path jarPath, String label) throws IOException {
+        Path jarReal = jarPath.toRealPath();
         String cp = System.getProperty("java.class.path", "");
         for (String entry : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
             if (entry.isBlank() || "*".equals(entry)) {
@@ -276,9 +279,9 @@ public final class LoaderMain {
             if (!Files.exists(cpPath)) {
                 continue;
             }
-            if (cpPath.toRealPath().equals(bridgeReal)) {
+            if (cpPath.toRealPath().equals(jarReal)) {
                 throw new IllegalStateException(
-                        "bridge.jar MUST NOT be on the application classpath (-cp): " + bridgeReal);
+                        label + " MUST NOT be on the application classpath (-cp): " + jarReal);
             }
         }
     }
