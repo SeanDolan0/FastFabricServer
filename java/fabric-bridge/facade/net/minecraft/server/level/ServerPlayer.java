@@ -5,11 +5,13 @@ import java.util.Objects;
 import java.util.UUID;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.server.level.ServerPlayer}.
  */
 public class ServerPlayer {
+    public ServerGamePacketListenerImpl connection;
     private final MinecraftServer server;
     private final ServerLevel level;
     private final UUID uuid;

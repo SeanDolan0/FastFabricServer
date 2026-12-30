@@ -122,6 +122,28 @@ if [[ -z "$BRIGADIER_JAR" || ! -f "$BRIGADIER_JAR" ]]; then
 fi
 FACADE_CP="${RUNTIME_CP}:$DFU_JAR:$BRIGADIER_JAR"
 
+# Add open-source MC runtime libraries required by networking/registry facades when present.
+if [[ -n "$MC_LIBS_DIR" && -d "$MC_LIBS_DIR" ]]; then
+  for rel in \
+    "com/mojang/authlib/13.0.85/authlib-13.0.85.jar" \
+    "it/unimi/dsi/fastutil/8.5.19/fastutil-8.5.19.jar" \
+    "io/netty/netty-buffer/4.2.19.Final/netty-buffer-4.2.19.Final.jar" \
+    "io/netty/netty-codec-base/4.2.19.Final/netty-codec-base-4.2.19.Final.jar" \
+    "io/netty/netty-common/4.2.19.Final/netty-common-4.2.19.Final.jar" \
+    "io/netty/netty-handler/4.2.19.Final/netty-handler-4.2.19.Final.jar" \
+    "io/netty/netty-resolver/4.2.19.Final/netty-resolver-4.2.19.Final.jar" \
+    "io/netty/netty-transport/4.2.19.Final/netty-transport-4.2.19.Final.jar" \
+    "org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar" \
+    "org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar"; do
+    jar_path="$MC_LIBS_DIR/$rel"
+    if [[ ! -f "$jar_path" ]]; then
+      echo "ERROR: Required open-source MC library missing: $jar_path" >&2
+      exit 1
+    fi
+    FACADE_CP="${FACADE_CP}:$jar_path"
+  done
+fi
+
 mapfile -t BRIDGE_SRCS < <(find "$SCRIPT_DIR/bridge" "$SCRIPT_DIR/facade" -name '*.java' | sort)
 "$JAVAC" --release 25 -encoding UTF-8 -g -Xlint:all -cp "$FACADE_CP" \
   -d "$OUT_DIR/classes/bridge" "${BRIDGE_SRCS[@]}"

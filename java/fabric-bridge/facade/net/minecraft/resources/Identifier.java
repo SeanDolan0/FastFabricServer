@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.resources;
 
+import io.netty.buffer.ByteBuf;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import net.minecraft.network.VarInt;
+import net.minecraft.network.codec.StreamCodec;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.resources.Identifier}.
@@ -10,6 +14,22 @@ public final class Identifier implements Comparable<Identifier> {
     public static final char NAMESPACE_SEPARATOR = ':';
     public static final String DEFAULT_NAMESPACE = "minecraft";
     public static final String REALMS_NAMESPACE = "realms";
+    public static final StreamCodec<ByteBuf, Identifier> STREAM_CODEC = new StreamCodec<>() {
+        @Override
+        public Identifier decode(ByteBuf buf) {
+            int len = VarInt.read(buf);
+            byte[] bytes = new byte[len];
+            buf.readBytes(bytes);
+            return Identifier.parse(new String(bytes, StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void encode(ByteBuf buf, Identifier value) {
+            byte[] bytes = value.toString().getBytes(StandardCharsets.UTF_8);
+            VarInt.write(buf, bytes.length);
+            buf.writeBytes(bytes);
+        }
+    };
 
     private final String namespace;
     private final String path;
