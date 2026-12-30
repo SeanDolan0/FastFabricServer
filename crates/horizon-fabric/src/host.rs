@@ -4,6 +4,7 @@
 //! JAR (checked via `horizon-fabric-mods`). Enforces that `bridge.jar` is **never** placed on
 //! the application classpath (`-cp`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -16,12 +17,28 @@ use horizon_fabric_mods::scan_dir;
 use serde_json::Value;
 
 use crate::cache::{CacheConfig, CacheError, ensure_runtime};
+use crate::handshake::FabricHandshakeConfig;
 use crate::ipc::{
     BootParams, BootResult, BridgeEvent, CallTestHookParams, CallTestHookResult,
-    DEFAULT_LOG_RING_CAPACITY, EventCallback, IpcClient, IpcError, LogEntry, PROTOCOL_VERSION,
-    PingParams, PingResult, ReadyEvent, ShutdownParams, ShutdownResult,
+    DEFAULT_LOG_RING_CAPACITY, EventCallback, IpcClient, IpcError, LoadedModInfo, LogEntry,
+    PROTOCOL_VERSION, PingParams, PingResult, ReadyEvent, ShutdownParams, ShutdownResult,
 };
 use crate::manifest::{DEFAULT_MANIFEST, MAIN_CLASS, RuntimeManifest};
+use crate::proto_ipc::{
+    BootRequest, CallTestHookRequest, PingRequest, ProtoIpcClient, RegistryQueryRequest,
+    RegistryQueryResponse, RequestPayload, ResponsePayload, ShutdownRequest,
+};
+use crate::registry_store::{Identifier, RegistryAttributes, RegistryStore};
+
+/// Wire framing transport used between [`FabricHost`] and the Java 25 sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpcTransport {
+    /// Line-delimited UTF-8 JSON (M0 default for backward compatibility).
+    #[default]
+    Json,
+    /// Length-prefixed binary Protobuf (`proto/fabric_bridge.proto`, `-Dhorizon.fabric.ipc=proto`).
+    Proto,
+}
 
 const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -60,6 +77,8 @@ pub struct HostConfig {
     pub log_ring_capacity: usize,
     /// Optional callback invoked for every bridge event (including `log`).
     pub on_event: Option<EventCallback>,
+    /// IPC wire transport (`Json` default; `Proto` passes `-Dhorizon.fabric.ipc=proto`).
+    pub ipc_transport: IpcTransport,
 }
 
 impl fmt::Debug for HostConfig {
@@ -78,6 +97,7 @@ impl fmt::Debug for HostConfig {
             .field("shutdown_timeout", &self.shutdown_timeout)
             .field("log_ring_capacity", &self.log_ring_capacity)
             .field("has_on_event", &self.on_event.is_some())
+            .field("ipc_transport", &self.ipc_transport)
             .finish()
     }
 }
@@ -106,6 +126,7 @@ impl HostConfig {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             log_ring_capacity: DEFAULT_LOG_RING_CAPACITY,
             on_event: None,
+            ipc_transport: IpcTransport::Json,
         }
     }
 }
@@ -129,6 +150,8 @@ pub enum HostError {
     MissingStdio,
     Ipc(IpcError),
     ProtocolMismatch { expected: u32, actual: u32 },
+    UnsupportedInJsonMode { operation: &'static str },
+    UnexpectedResponse { operation: &'static str },
 }
 
 impl fmt::Display for HostError {
@@ -152,6 +175,15 @@ impl fmt::Display for HostError {
                 f,
                 "IPC protocol version mismatch: expected {expected}, got {actual}"
             ),
+            Self::UnsupportedInJsonMode { operation } => {
+                write!(
+                    f,
+                    "`{operation}` requires IpcTransport::Proto (FFS_FABRIC_IPC=proto)"
+                )
+            }
+            Self::UnexpectedResponse { operation } => {
+                write!(f, "unexpected bridge response payload for `{operation}`")
+            }
         }
     }
 }
@@ -219,6 +251,9 @@ pub fn build_launch_args(
         config.manifest.java_version
     ));
     args.push(format!("-Dhorizon.game.dir={}", config.game_dir.display()));
+    if config.ipc_transport == IpcTransport::Proto {
+        args.push("-Dhorizon.fabric.ipc=proto".to_owned());
+    }
     args.extend(config.extra_jvm_args.iter().cloned());
     args.push("-cp".to_owned());
     args.push(cp_string);
@@ -249,10 +284,38 @@ fn assert_bridge_off_classpath(bridge_jar: &Path, classpath: &[PathBuf]) -> Resu
     Ok(())
 }
 
-/// Active Fabric sidecar JVM process with line-delimited JSON IPC.
+enum ActiveIpc {
+    Json(IpcClient),
+    Proto(ProtoIpcClient),
+}
+
+impl ActiveIpc {
+    fn join_readers(&self) {
+        match self {
+            Self::Json(c) => c.join_readers(),
+            Self::Proto(c) => c.join_readers(),
+        }
+    }
+
+    fn recent_logs(&self) -> Vec<LogEntry> {
+        match self {
+            Self::Json(c) => c.recent_logs(),
+            Self::Proto(c) => c.recent_logs(),
+        }
+    }
+
+    fn recent_events(&self) -> Vec<BridgeEvent> {
+        match self {
+            Self::Json(c) => c.recent_events(),
+            Self::Proto(c) => c.recent_events(),
+        }
+    }
+}
+
+/// Active Fabric sidecar JVM process with JSON or binary Protobuf IPC.
 pub struct FabricHost {
     child: Child,
-    ipc: IpcClient,
+    ipc: ActiveIpc,
     ready: ReadyEvent,
     boot_result: BootResult,
     call_timeout: Duration,
@@ -316,8 +379,9 @@ impl FabricHost {
             runtime_mapping_namespace: "official".to_owned(),
         };
 
-        Self::from_child(
+        Self::from_child_with_transport(
             child,
+            config.ipc_transport,
             config.ready_timeout,
             &boot_params,
             config.boot_timeout,
@@ -328,11 +392,36 @@ impl FabricHost {
         )
     }
 
-    /// Attach to an already-spawned sidecar child process, wait for `ready`, and invoke `boot`.
+    /// Attach to an already-spawned JSON IPC sidecar child process, wait for `ready`, and invoke `boot`.
     ///
     /// On handshake or boot failure, the child process is killed and reaped before returning.
     pub fn from_child(
+        child: Child,
+        ready_timeout: Duration,
+        boot_params: &BootParams,
+        boot_timeout: Duration,
+        call_timeout: Duration,
+        shutdown_timeout: Duration,
+        log_ring_capacity: usize,
+        on_event: Option<EventCallback>,
+    ) -> Result<Self, HostError> {
+        Self::from_child_with_transport(
+            child,
+            IpcTransport::Json,
+            ready_timeout,
+            boot_params,
+            boot_timeout,
+            call_timeout,
+            shutdown_timeout,
+            log_ring_capacity,
+            on_event,
+        )
+    }
+
+    /// Attach to an already-spawned sidecar child process using the chosen [`IpcTransport`].
+    pub fn from_child_with_transport(
         mut child: Child,
+        transport: IpcTransport,
         ready_timeout: Duration,
         boot_params: &BootParams,
         boot_timeout: Duration,
@@ -348,9 +437,28 @@ impl FabricHost {
             return Err(HostError::MissingStdio);
         };
 
-        let ipc = IpcClient::new(stdin, stdout, stderr, log_ring_capacity, on_event);
+        let ipc = match transport {
+            IpcTransport::Json => ActiveIpc::Json(IpcClient::new(
+                stdin,
+                stdout,
+                stderr,
+                log_ring_capacity,
+                on_event,
+            )),
+            IpcTransport::Proto => ActiveIpc::Proto(ProtoIpcClient::new(
+                stdin,
+                stdout,
+                stderr,
+                log_ring_capacity,
+                on_event,
+            )),
+        };
 
-        let ready = match ipc.wait_ready(ready_timeout) {
+        let ready = match &ipc {
+            ActiveIpc::Json(c) => c.wait_ready(ready_timeout),
+            ActiveIpc::Proto(c) => c.wait_ready(ready_timeout),
+        };
+        let ready = match ready {
             Ok(r) => r,
             Err(err) => {
                 kill_and_wait(&mut child);
@@ -367,12 +475,49 @@ impl FabricHost {
             });
         }
 
-        let boot_result: BootResult = match ipc.call("boot", boot_params, boot_timeout) {
+        let boot_result: Result<BootResult, HostError> = match &ipc {
+            ActiveIpc::Json(c) => c
+                .call("boot", boot_params, boot_timeout)
+                .map_err(HostError::Ipc),
+            ActiveIpc::Proto(c) => c
+                .call(
+                    "boot",
+                    RequestPayload::Boot(BootRequest {
+                        mc_version: boot_params.mc_version.clone(),
+                        java_version: boot_params.java_version,
+                        mods_dir: boot_params.mods_dir.clone(),
+                        bridge_jar: boot_params.bridge_jar.clone(),
+                        game_dir: boot_params.game_dir.clone(),
+                        side: boot_params.side.clone(),
+                        runtime_mapping_namespace: boot_params.runtime_mapping_namespace.clone(),
+                    }),
+                    boot_timeout,
+                )
+                .map_err(HostError::Ipc)
+                .and_then(|resp| match resp.payload {
+                    Some(ResponsePayload::Boot(b)) => Ok(BootResult {
+                        loader_version: b.loader_version,
+                        mc_version: b.mc_version,
+                        mods: b
+                            .mods
+                            .into_iter()
+                            .map(|m| LoadedModInfo {
+                                id: m.id,
+                                version: m.version,
+                                nested_count: m.nested_count,
+                            })
+                            .collect(),
+                        entrypoints_invoked: b.entrypoints_invoked,
+                    }),
+                    _ => Err(HostError::UnexpectedResponse { operation: "boot" }),
+                }),
+        };
+        let boot_result = match boot_result {
             Ok(r) => r,
             Err(err) => {
                 kill_and_wait(&mut child);
                 ipc.join_readers();
-                return Err(HostError::Ipc(err));
+                return Err(err);
             }
         };
 
@@ -387,6 +532,14 @@ impl FabricHost {
         })
     }
 
+    /// Active IPC wire transport mode.
+    pub fn transport(&self) -> IpcTransport {
+        match self.ipc {
+            ActiveIpc::Json(_) => IpcTransport::Json,
+            ActiveIpc::Proto(_) => IpcTransport::Proto,
+        }
+    }
+
     /// Startup `ready` metadata reported by the bridge.
     pub fn ready(&self) -> &ReadyEvent {
         &self.ready
@@ -399,9 +552,23 @@ impl FabricHost {
 
     /// Send a `ping` RPC and verify the response.
     pub fn ping(&self, seq: u64) -> Result<PingResult, HostError> {
-        Ok(self
-            .ipc
-            .call("ping", &PingParams { seq }, self.call_timeout)?)
+        match &self.ipc {
+            ActiveIpc::Json(c) => Ok(c.call("ping", &PingParams { seq }, self.call_timeout)?),
+            ActiveIpc::Proto(c) => {
+                let resp = c.call(
+                    "ping",
+                    RequestPayload::Ping(PingRequest { seq }),
+                    self.call_timeout,
+                )?;
+                match resp.payload {
+                    Some(ResponsePayload::Ping(p)) => Ok(PingResult {
+                        seq: p.seq,
+                        uptime_ms: p.uptime_ms,
+                    }),
+                    _ => Err(HostError::UnexpectedResponse { operation: "ping" }),
+                }
+            }
+        }
     }
 
     /// Invoke the M0 Mixin verification hook inside the Knot-loaded bridge JAR.
@@ -409,18 +576,73 @@ impl FabricHost {
         &self,
         input: impl Into<String>,
     ) -> Result<CallTestHookResult, HostError> {
-        Ok(self.ipc.call(
-            "call_test_hook",
-            &CallTestHookParams {
-                input: input.into(),
-            },
-            self.call_timeout,
-        )?)
+        let input = input.into();
+        match &self.ipc {
+            ActiveIpc::Json(c) => Ok(c.call(
+                "call_test_hook",
+                &CallTestHookParams { input },
+                self.call_timeout,
+            )?),
+            ActiveIpc::Proto(c) => {
+                let resp = c.call(
+                    "call_test_hook",
+                    RequestPayload::CallTestHook(CallTestHookRequest { input }),
+                    self.call_timeout,
+                )?;
+                match resp.payload {
+                    Some(ResponsePayload::CallTestHook(r)) => Ok(CallTestHookResult {
+                        output: r.output,
+                        mutated: r.mutated,
+                    }),
+                    _ => Err(HostError::UnexpectedResponse {
+                        operation: "call_test_hook",
+                    }),
+                }
+            }
+        }
     }
 
-    /// Issue a raw RPC call against the bridge.
+    /// Query live registry entries and attributes from the bridge over binary Protobuf IPC.
+    ///
+    /// Returns [`HostError::UnsupportedInJsonMode`] when using `IpcTransport::Json`.
+    pub fn query_registries(
+        &self,
+        registry_key: &str,
+        list_all: bool,
+    ) -> Result<RegistryQueryResponse, HostError> {
+        match &self.ipc {
+            ActiveIpc::Json(_) => Err(HostError::UnsupportedInJsonMode {
+                operation: "registry_query",
+            }),
+            ActiveIpc::Proto(c) => {
+                let resp = c.call(
+                    "registry_query",
+                    RequestPayload::RegistryQuery(RegistryQueryRequest {
+                        registry_key: registry_key.to_owned(),
+                        entry_id: String::new(),
+                        raw_id: 0,
+                        list_all,
+                    }),
+                    self.call_timeout,
+                )?;
+                match resp.payload {
+                    Some(ResponsePayload::RegistryQuery(r)) => Ok(r),
+                    _ => Err(HostError::UnexpectedResponse {
+                        operation: "registry_query",
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Issue a raw JSON RPC call against the bridge (supported in `IpcTransport::Json` mode).
     pub fn call_raw(&self, method: &str, params: Value) -> Result<Value, HostError> {
-        Ok(self.ipc.call_raw(method, params, self.call_timeout)?)
+        match &self.ipc {
+            ActiveIpc::Json(c) => Ok(c.call_raw(method, params, self.call_timeout)?),
+            ActiveIpc::Proto(_) => Err(HostError::UnsupportedInJsonMode {
+                operation: "call_raw",
+            }),
+        }
     }
 
     /// Snapshot the bounded log ring tail.
@@ -441,14 +663,29 @@ impl FabricHost {
         }
         self.stopped = true;
 
-        let rpc_res: Result<ShutdownResult, IpcError> = self.ipc.call(
-            "shutdown",
-            &ShutdownParams {
-                reason: reason.to_owned(),
-                timeout_ms: self.shutdown_timeout.as_millis() as u64,
-            },
-            self.shutdown_timeout,
-        );
+        let rpc_res: Result<ShutdownResult, IpcError> = match &self.ipc {
+            ActiveIpc::Json(c) => c.call(
+                "shutdown",
+                &ShutdownParams {
+                    reason: reason.to_owned(),
+                    timeout_ms: self.shutdown_timeout.as_millis() as u64,
+                },
+                self.shutdown_timeout,
+            ),
+            ActiveIpc::Proto(c) => c
+                .call(
+                    "shutdown",
+                    RequestPayload::Shutdown(ShutdownRequest {
+                        reason: reason.to_owned(),
+                        timeout_ms: self.shutdown_timeout.as_millis() as u64,
+                    }),
+                    self.shutdown_timeout,
+                )
+                .map(|resp| match resp.payload {
+                    Some(ResponsePayload::Shutdown(s)) => ShutdownResult { clean: s.clean },
+                    _ => ShutdownResult { clean: false },
+                }),
+        };
 
         let exited_cleanly = wait_for_exit(&mut self.child, self.shutdown_timeout);
         if !exited_cleanly {
@@ -469,22 +706,73 @@ impl Drop for FabricHost {
             return;
         }
         self.stopped = true;
-        let _ = self.ipc.call::<ShutdownParams, ShutdownResult>(
-            "shutdown",
-            &ShutdownParams {
-                reason: "drop".to_owned(),
-                timeout_ms: self.shutdown_timeout.as_millis() as u64,
-            },
-            self.shutdown_timeout.min(Duration::from_secs(2)),
-        );
-        if !wait_for_exit(
-            &mut self.child,
-            self.shutdown_timeout.min(Duration::from_secs(2)),
-        ) {
+        let grace = self.shutdown_timeout.min(Duration::from_secs(2));
+        match &self.ipc {
+            ActiveIpc::Json(c) => {
+                let _ = c.call::<ShutdownParams, ShutdownResult>(
+                    "shutdown",
+                    &ShutdownParams {
+                        reason: "drop".to_owned(),
+                        timeout_ms: self.shutdown_timeout.as_millis() as u64,
+                    },
+                    grace,
+                );
+            }
+            ActiveIpc::Proto(c) => {
+                let _ = c.call(
+                    "shutdown",
+                    RequestPayload::Shutdown(ShutdownRequest {
+                        reason: "drop".to_owned(),
+                        timeout_ms: self.shutdown_timeout.as_millis() as u64,
+                    }),
+                    grace,
+                );
+            }
+        }
+        if !wait_for_exit(&mut self.child, grace) {
             kill_and_wait(&mut self.child);
         }
         self.ipc.join_readers();
     }
+}
+
+/// Convert live [`RegistryQueryResponse`] snapshots returned by the bridge into a
+/// [`FabricHandshakeConfig`].
+///
+/// Registries with `OPTIONAL` (bit `0`) allow vanilla clients; non-`OPTIONAL` registries
+/// containing non-`minecraft:` entries populate `required_modded_registries` so vanilla clients
+/// receive an explicit missing-mods disconnect during configuration.
+pub fn handshake_config_from_registry_responses(
+    responses: &[RegistryQueryResponse],
+    supported_common_versions: Vec<i32>,
+) -> Result<FabricHandshakeConfig, String> {
+    let mut store = RegistryStore::new();
+    for resp in responses {
+        if resp.registry_key.is_empty() || resp.entries.is_empty() {
+            continue;
+        }
+        let key = Identifier::parse(&resp.registry_key)
+            .map_err(|e| format!("invalid registry key `{}`: {e}", resp.registry_key))?;
+        let attrs = RegistryAttributes::from_bits_truncate(resp.attributes as u8)
+            .union(RegistryAttributes::SYNCED);
+        let reg = store.get_or_create(key, attrs);
+        reg.set_attributes(attrs);
+        for entry in &resp.entries {
+            let entry_id = Identifier::parse(&entry.id).map_err(|e| {
+                format!(
+                    "invalid entry id `{}` in `{}`: {e}",
+                    entry.id, resp.registry_key
+                )
+            })?;
+            reg.register_with_raw_id(entry.raw_id, entry_id)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(FabricHandshakeConfig::from_registry_store(
+        &store,
+        supported_common_versions,
+        BTreeSet::new(),
+    ))
 }
 
 fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
@@ -922,6 +1210,374 @@ for raw in sys.stdin:
 
         let shutdown = host.shutdown("test").expect("graceful shutdown succeeds");
         assert!(shutdown.clean);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_args_add_proto_property_only_in_proto_mode() {
+        let root = temp_dir("proto-flag");
+        let launcher = root.join("launcher.jar");
+        let bridge = root.join("bridge.jar");
+        let runtime = root.join("fabric-loader-0.20.1.jar");
+        fs::write(&launcher, b"l").unwrap();
+        fs::write(&bridge, b"b").unwrap();
+        fs::write(&runtime, b"r").unwrap();
+
+        let mut cfg = HostConfig::new(root.join("mods"), root.join("game"), launcher, bridge);
+        let json_cmd = build_launch_args(&cfg, std::slice::from_ref(&runtime)).unwrap();
+        assert!(
+            !json_cmd
+                .args
+                .contains(&"-Dhorizon.fabric.ipc=proto".to_owned())
+        );
+
+        cfg.ipc_transport = IpcTransport::Proto;
+        let proto_cmd = build_launch_args(&cfg, std::slice::from_ref(&runtime)).unwrap();
+        assert!(
+            proto_cmd
+                .args
+                .contains(&"-Dhorizon.fabric.ipc=proto".to_owned())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handshake_config_from_live_registry_query_allows_optional_and_rejects_required() {
+        use crate::handshake::{FabricHandshakeState, HandshakeAction};
+        use crate::proto_ipc::RegistryEntry;
+        use crate::wire::FABRIC_PING_ID;
+
+        let optional_resp = vec![RegistryQueryResponse {
+            registry_key: "minecraft:item".to_owned(),
+            attributes: u32::from(RegistryAttributes::OPTIONAL.bits()),
+            entries: vec![
+                RegistryEntry {
+                    raw_id: 0,
+                    id: "minecraft:air".to_owned(),
+                },
+                RegistryEntry {
+                    raw_id: 1,
+                    id: "demo:widget".to_owned(),
+                },
+            ],
+        }];
+        let opt_cfg = handshake_config_from_registry_responses(&optional_resp, vec![1]).unwrap();
+        assert!(opt_cfg.required_modded_registries.is_empty());
+        let mut opt_state = FabricHandshakeState::new(opt_cfg);
+        let _ = opt_state.start().unwrap();
+        assert!(matches!(
+            opt_state.on_pong(FABRIC_PING_ID).unwrap().as_slice(),
+            [HandshakeAction::FinishVanilla]
+        ));
+
+        let required_resp = vec![RegistryQueryResponse {
+            registry_key: "minecraft:item".to_owned(),
+            attributes: 0,
+            entries: vec![
+                RegistryEntry {
+                    raw_id: 0,
+                    id: "minecraft:air".to_owned(),
+                },
+                RegistryEntry {
+                    raw_id: 1,
+                    id: "demo:required_block".to_owned(),
+                },
+            ],
+        }];
+        let req_cfg = handshake_config_from_registry_responses(&required_resp, vec![1]).unwrap();
+        assert_eq!(req_cfg.required_modded_registries, vec!["minecraft:item"]);
+        let mut req_state = FabricHandshakeState::new(req_cfg);
+        let _ = req_state.start().unwrap();
+        assert!(matches!(
+            req_state.on_pong(FABRIC_PING_ID).unwrap().as_slice(),
+            [HandshakeAction::Reject { .. }]
+        ));
+    }
+
+    #[test]
+    fn mock_proto_sidecar_lifecycle_registry_query_oversized_and_crash() {
+        use crate::proto_ipc::{MAX_FRAME_BYTES, in_callback};
+        use std::sync::{Arc, Mutex};
+
+        let root = temp_dir("mock-proto");
+        let script = root.join("mock_proto_bridge.py");
+        fs::write(
+            &script,
+            r#"
+import struct, sys
+
+def enc_varint(n):
+    u = n & 0xFFFFFFFFFFFFFFFF
+    out = bytearray()
+    while True:
+        b = u & 0x7F
+        u >>= 7
+        if u:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def dec_varint(buf, pos):
+    res = 0
+    shift = 0
+    while True:
+        b = buf[pos]; pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+
+def fld_varint(tag, val):
+    return enc_varint((tag << 3) | 0) + enc_varint(val)
+
+def fld_bytes(tag, data):
+    return enc_varint((tag << 3) | 2) + enc_varint(len(data)) + data
+
+def fld_str(tag, text):
+    return fld_bytes(tag, text.encode("utf-8"))
+
+def parse_fields(buf):
+    out = {}
+    pos = 0
+    while pos < len(buf):
+        key, pos = dec_varint(buf, pos)
+        tag = key >> 3
+        wt = key & 7
+        if wt == 0:
+            v, pos = dec_varint(buf, pos)
+        elif wt == 2:
+            ln, pos = dec_varint(buf, pos)
+            v = buf[pos:pos+ln]; pos += ln
+        else:
+            raise ValueError(f"unsupported wire type {wt}")
+        out[tag] = v
+    return out
+
+def send_env(eid, body_tag, body):
+    env = fld_varint(1, eid) + fld_bytes(body_tag, body)
+    sys.stdout.buffer.write(struct.pack(">I", len(env)) + env)
+    sys.stdout.buffer.flush()
+
+def recv_env():
+    hdr = sys.stdin.buffer.read(4)
+    if not hdr:
+        return None
+    (ln,) = struct.unpack(">I", hdr)
+    return parse_fields(sys.stdin.buffer.read(ln))
+
+mode = sys.argv[1]
+ready = fld_varint(1, 1) + fld_str(2, "25.0.0") + fld_str(3, "0.20.1")
+send_env(0, 4, fld_bytes(1, ready))
+
+while True:
+    env = recv_env()
+    if env is None:
+        break
+    eid = env.get(1, 0)
+    req = parse_fields(env[2])
+    if 1 in req:  # boot
+        log = fld_str(1, "INFO") + fld_str(2, "mock") + fld_str(3, "proto boot ok") + fld_str(4, "stdout")
+        send_env(0, 4, fld_bytes(2, log))
+        mod = fld_str(1, "demo") + fld_str(2, "1.0.0") + fld_varint(3, 1)
+        boot_resp = fld_str(1, "0.20.1") + fld_str(2, "26.4.1") + fld_bytes(3, mod) + fld_str(4, "server")
+        send_env(eid, 3, fld_varint(1, 1) + fld_bytes(3, boot_resp))
+    elif 2 in req:  # ping
+        if mode == "crash_on_ping":
+            sys.stderr.write("proto fatal crash\n")
+            sys.stderr.flush()
+            sys.exit(42)
+        if mode == "oversized_on_ping":
+            sys.stdout.buffer.write(struct.pack(">I", 16 * 1024 * 1024 + 1))
+            sys.stdout.buffer.flush()
+            sys.exit(0)
+        p = parse_fields(req[2])
+        ping_resp = fld_varint(1, p.get(1, 0)) + fld_varint(2, 77)
+        send_env(eid, 3, fld_varint(1, 1) + fld_bytes(4, ping_resp))
+    elif 3 in req:  # call_test_hook
+        h = parse_fields(req[3])
+        inp = h.get(1, b"").decode("utf-8")
+        hr = fld_str(1, "proto:" + inp) + fld_varint(2, 1)
+        send_env(eid, 3, fld_varint(1, 1) + fld_bytes(5, hr))
+    elif 6 in req:  # registry_query
+        rq = parse_fields(req[6])
+        reg_key = rq.get(1, b"").decode("utf-8")
+        e0 = fld_varint(1, 0) + fld_str(2, "minecraft:air")
+        e1 = fld_varint(1, 1) + fld_str(2, "demo:ruby")
+        qr = fld_str(1, reg_key) + fld_varint(2, 0) + fld_bytes(3, e0) + fld_bytes(3, e1)
+        send_env(eid, 3, fld_varint(1, 1) + fld_bytes(8, qr))
+    elif 4 in req:  # shutdown
+        sr = fld_varint(1, 1)
+        send_env(eid, 3, fld_varint(1, 1) + fld_bytes(6, sr))
+        sys.exit(0)
+"#,
+        )
+        .unwrap();
+
+        let boot_params = BootParams {
+            mc_version: "26.4.1".to_owned(),
+            java_version: 25,
+            mods_dir: root.display().to_string(),
+            bridge_jar: root.join("bridge.jar").display().to_string(),
+            game_dir: root.display().to_string(),
+            side: "server".to_owned(),
+            runtime_mapping_namespace: "official".to_owned(),
+        };
+
+        // 1. Happy path + callback re-entrancy guard check
+        let saw_reentrant_guard = Arc::new(Mutex::new(false));
+        let saw_clone = Arc::clone(&saw_reentrant_guard);
+        let cb: EventCallback = Arc::new(move |ev| {
+            if matches!(ev, BridgeEvent::Log(l) if l.message == "proto boot ok") {
+                *saw_clone.lock().unwrap() = in_callback();
+            }
+        });
+        let child = Command::new("python3")
+            .arg(&script)
+            .arg("normal")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut host = FabricHost::from_child_with_transport(
+            child,
+            IpcTransport::Proto,
+            Duration::from_secs(5),
+            &boot_params,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            200,
+            Some(cb),
+        )
+        .expect("proto boot succeeds");
+        assert_eq!(host.transport(), IpcTransport::Proto);
+        assert!(*saw_reentrant_guard.lock().unwrap());
+
+        let ping = host.ping(12).unwrap();
+        assert_eq!((ping.seq, ping.uptime_ms), (12, 77));
+        let hook = host.call_test_hook("abc").unwrap();
+        assert!(hook.mutated && hook.output == "proto:abc");
+        let reg = host.query_registries("minecraft:item", true).unwrap();
+        assert_eq!(reg.registry_key, "minecraft:item");
+        assert_eq!(reg.entries.len(), 2);
+        let hs_cfg = handshake_config_from_registry_responses(&[reg], vec![1]).unwrap();
+        assert_eq!(hs_cfg.required_modded_registries, vec!["minecraft:item"]);
+        assert!(host.shutdown("test").unwrap().clean);
+
+        // 2. Oversized frame header fails immediately (no hang / no giant alloc)
+        let oversized_child = Command::new("python3")
+            .arg(&script)
+            .arg("oversized_on_ping")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let oversized_host = FabricHost::from_child_with_transport(
+            oversized_child,
+            IpcTransport::Proto,
+            Duration::from_secs(5),
+            &boot_params,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            200,
+            None,
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = oversized_host.ping(1).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            err.to_string().contains(&MAX_FRAME_BYTES.to_string()),
+            "{err}"
+        );
+        drop(oversized_host);
+
+        // 3. Crashed child fails pending call immediately
+        let crash_child = Command::new("python3")
+            .arg(&script)
+            .arg("crash_on_ping")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let crash_host = FabricHost::from_child_with_transport(
+            crash_child,
+            IpcTransport::Proto,
+            Duration::from_secs(5),
+            &boot_params,
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            200,
+            None,
+        )
+        .unwrap();
+        let started = Instant::now();
+        let crash_err = crash_host.ping(1).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(
+            crash_err,
+            HostError::Ipc(IpcError::Disconnected { .. })
+        ));
+        drop(crash_host);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn real_jvm_proto_ipc_end_to_end_when_configured() {
+        if std::env::var("FFS_TEST_PROTO_LIVE").as_deref() != Ok("1") {
+            return;
+        }
+        let (Some(bridge_dir), Some(runtime_dir)) = (
+            std::env::var_os("FFS_JAVA_BRIDGE_DIR").map(PathBuf::from),
+            std::env::var_os("FFS_FABRIC_RUNTIME_DIR").map(PathBuf::from),
+        ) else {
+            return;
+        };
+
+        let root = temp_dir("real-jvm-proto");
+        let mods_dir = root.join("mods");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let built_mod = bridge_dir.join("mods").join("m0-test-mod.jar");
+        let expect_mutated = if built_mod.is_file() {
+            fs::copy(&built_mod, mods_dir.join("m0-test-mod.jar")).unwrap();
+            true
+        } else {
+            false
+        };
+
+        let java_bin = std::env::var_os("JAVA_HOME")
+            .map(|h| PathBuf::from(h).join("bin").join("java"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("java"));
+
+        let mut cfg = HostConfig::new(
+            mods_dir,
+            game_dir,
+            bridge_dir.join("launcher.jar"),
+            bridge_dir.join("bridge.jar"),
+        );
+        cfg.java_bin = java_bin;
+        cfg.ipc_transport = IpcTransport::Proto;
+        cfg.runtime_cache.runtime_override_dir = Some(runtime_dir);
+
+        let mut host = FabricHost::start(cfg).expect("real JVM proto FabricHost boot succeeds");
+        assert_eq!(host.transport(), IpcTransport::Proto);
+        assert_eq!(host.ready().protocol, PROTOCOL_VERSION);
+        let ping = host.ping(9).unwrap();
+        assert_eq!(ping.seq, 9);
+        let hook = host.call_test_hook("hello-proto").unwrap();
+        assert_eq!(hook.mutated, expect_mutated);
+        let _ = host.query_registries("minecraft:item", true).unwrap();
+        assert!(host.shutdown("test").unwrap().clean);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -16,11 +16,21 @@ use horizon_hooks::TooLate;
 use horizon_hooks::fabric::{ConfigHandshakeAction, ConfigHandshakeSession, ExternalSidecar};
 
 use crate::handshake::{FabricHandshakeConfig, FabricHandshakeState, HandshakeAction};
-use crate::host::{FabricHost, HostConfig};
+use crate::host::{FabricHost, HostConfig, IpcTransport, handshake_config_from_registry_responses};
 use crate::ipc::BridgeEvent;
+use crate::wire::COMMON_VERSION_SUPPORTED;
 
 const LAUNCHER_JAR: &str = "launcher.jar";
 const BRIDGE_JAR: &str = "bridge.jar";
+const DEFAULT_SYNC_REGISTRIES: &[&str] = &["minecraft:block", "minecraft:item", "minecraft:fluid"];
+
+/// Parse `FFS_FABRIC_IPC` transport selection (`"proto"` selects binary Protobuf).
+pub fn parse_ipc_transport(raw: Option<&str>) -> IpcTransport {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("proto") => IpcTransport::Proto,
+        _ => IpcTransport::Json,
+    }
+}
 
 /// Configurable paths for launching the Fabric sidecar JVM.
 #[derive(Debug, Clone, Default)]
@@ -33,6 +43,8 @@ pub struct FabricSidecarOptions {
     pub download_base_url: Option<String>,
     /// Optional explicit Java binary path (otherwise `$JAVA_HOME/bin/java` or `"java"`).
     pub java_bin: Option<PathBuf>,
+    /// IPC transport selection (`FFS_FABRIC_IPC=proto|json`, defaults to `Json`).
+    pub ipc_transport: IpcTransport,
 }
 
 impl FabricSidecarOptions {
@@ -46,6 +58,7 @@ impl FabricSidecarOptions {
                 p.push(if cfg!(windows) { "java.exe" } else { "java" });
                 p
             });
+        let ipc_env = std::env::var("FFS_FABRIC_IPC").ok();
         Self {
             bridge_dir: std::env::var_os("FFS_JAVA_BRIDGE_DIR")
                 .filter(|v| !v.is_empty())
@@ -57,6 +70,7 @@ impl FabricSidecarOptions {
                 .ok()
                 .filter(|v| !v.is_empty()),
             java_bin,
+            ipc_transport: parse_ipc_transport(ipc_env.as_deref()),
         }
     }
 
@@ -154,6 +168,7 @@ impl ExternalSidecar for FabricSidecar {
         config.java_bin = opts.resolve_java_bin();
         config.runtime_cache.runtime_override_dir = opts.runtime_dir;
         config.runtime_cache.download_base_url = opts.download_base_url;
+        config.ipc_transport = opts.ipc_transport;
         config.on_event = Some(Arc::new(|event| match event {
             BridgeEvent::Log(log) => {
                 eprintln!("[Fabric/{}] [{}] {}", log.level, log.logger, log.message);
@@ -179,12 +194,44 @@ impl ExternalSidecar for FabricSidecar {
         let host = FabricHost::start(config).map_err(|e| e.to_string())?;
         let boot = host.boot_result();
         eprintln!(
-            "[Fabric] booted Minecraft {} with Fabric Loader {} ({} mod(s), {} entrypoint(s))",
+            "[Fabric] booted Minecraft {} with Fabric Loader {} ({} mod(s), {} entrypoint(s), ipc={:?})",
             boot.mc_version,
             boot.loader_version,
             boot.mods.len(),
-            boot.entrypoints_invoked.len()
+            boot.entrypoints_invoked.len(),
+            host.transport()
         );
+
+        // In Proto mode, query live registry state from the bridge so non-OPTIONAL modded
+        // registries trigger vanilla rejection during configuration.
+        if host.transport() == IpcTransport::Proto {
+            let mut responses = Vec::with_capacity(DEFAULT_SYNC_REGISTRIES.len());
+            for key in DEFAULT_SYNC_REGISTRIES {
+                match host.query_registries(key, true) {
+                    Ok(resp) => responses.push(resp),
+                    Err(err) => {
+                        eprintln!("[Fabric/WARN] registry_query `{key}` failed: {err}");
+                    }
+                }
+            }
+            if !responses.is_empty() {
+                match handshake_config_from_registry_responses(
+                    &responses,
+                    COMMON_VERSION_SUPPORTED.to_vec(),
+                ) {
+                    Ok(cfg) => {
+                        *self
+                            .handshake_config
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(cfg);
+                    }
+                    Err(err) => {
+                        eprintln!("[Fabric/WARN] invalid registry_query snapshot: {err}");
+                    }
+                }
+            }
+        }
+
         let mut slot = self.host.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(mut previous) = slot.replace(host) {
             drop(slot);
@@ -332,6 +379,7 @@ mod tests {
             runtime_dir: None,
             download_base_url: None,
             java_bin: None,
+            ipc_transport: IpcTransport::Json,
         });
         sidecar.start(&dir, &dir, "26.4.1").unwrap();
         assert!(!sidecar.is_running());
@@ -396,5 +444,14 @@ mod tests {
             .unwrap();
         assert!(done.is_empty());
         assert!(adapter.ready_to_finish());
+    }
+
+    #[test]
+    fn parse_ipc_transport_defaults_to_json_and_selects_proto() {
+        assert_eq!(parse_ipc_transport(None), IpcTransport::Json);
+        assert_eq!(parse_ipc_transport(Some("")), IpcTransport::Json);
+        assert_eq!(parse_ipc_transport(Some("json")), IpcTransport::Json);
+        assert_eq!(parse_ipc_transport(Some("proto")), IpcTransport::Proto);
+        assert_eq!(parse_ipc_transport(Some("PROTO")), IpcTransport::Proto);
     }
 }

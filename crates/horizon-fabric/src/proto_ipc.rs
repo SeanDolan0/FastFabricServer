@@ -5,11 +5,22 @@
 //! unit tests cross-verify wire compatibility against `protoc --encode` / `--decode` when present.
 
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::process::{ChildStderr, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use prost::{Enumeration, Message, Oneof};
+
+use crate::ipc::{
+    BridgeEvent, EntrypointEvent as JsonEntrypointEvent, EventCallback,
+    FatalEvent as JsonFatalEvent, IpcError, LoadedModInfo, LogEntry, LogEvent as JsonLogEvent,
+    ReadyEvent as JsonReadyEvent, RpcError,
+};
 
 /// Current M1 Protobuf IPC protocol version.
 pub const PROTO_IPC_VERSION: u32 = 1;
@@ -559,6 +570,421 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Envelope>, ProtoIpcE
     }
 
     Ok(Some(Envelope::decode(body.as_slice())?))
+}
+
+// --- Threaded binary Protobuf IPC client ---
+
+const DEFAULT_PROTO_EVENT_HISTORY_CAPACITY: usize = 256;
+
+type PendingProtoSender = mpsc::Sender<Result<Response, IpcError>>;
+
+struct ProtoIpcState {
+    pending: HashMap<u64, PendingProtoSender>,
+    ready: Option<JsonReadyEvent>,
+    events: VecDeque<BridgeEvent>,
+    logs: VecDeque<LogEntry>,
+    log_capacity: usize,
+    disconnected: Option<String>,
+}
+
+impl ProtoIpcState {
+    fn push_log(&mut self, entry: LogEntry) {
+        if self.log_capacity == 0 {
+            return;
+        }
+        if self.logs.len() == self.log_capacity {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(entry);
+    }
+
+    fn push_event(&mut self, event: BridgeEvent) {
+        if self.events.len() == DEFAULT_PROTO_EVENT_HISTORY_CAPACITY {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn mark_disconnected(&mut self, reason: String) {
+        if self.disconnected.is_none() {
+            self.disconnected = Some(reason.clone());
+        }
+        for (_, tx) in self.pending.drain() {
+            let _ = tx.send(Err(IpcError::Disconnected {
+                reason: reason.clone(),
+            }));
+        }
+    }
+}
+
+struct ProtoShared {
+    state: Mutex<ProtoIpcState>,
+    notify: Condvar,
+}
+
+/// Binary length-prefixed Protobuf IPC client attached to a running sidecar child process.
+pub struct ProtoIpcClient {
+    stdin: Mutex<ChildStdin>,
+    next_id: AtomicU64,
+    shared: Arc<ProtoShared>,
+    stdout_thread: Mutex<Option<JoinHandle<()>>>,
+    stderr_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ProtoIpcClient {
+    /// Wrap child stdio pipes and spawn background reader threads for binary stdout and raw stderr.
+    pub fn new(
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        log_capacity: usize,
+        on_event: Option<EventCallback>,
+    ) -> Self {
+        let shared = Arc::new(ProtoShared {
+            state: Mutex::new(ProtoIpcState {
+                pending: HashMap::new(),
+                ready: None,
+                events: VecDeque::new(),
+                logs: VecDeque::with_capacity(log_capacity.min(256)),
+                log_capacity,
+                disconnected: None,
+            }),
+            notify: Condvar::new(),
+        });
+
+        let stdout_shared = Arc::clone(&shared);
+        let stdout_cb = on_event;
+        let stdout_thread = thread::Builder::new()
+            .name("fabric-proto-ipc-stdout".into())
+            .spawn(move || read_proto_stdout_loop(stdout, stdout_shared, stdout_cb))
+            .expect("spawn fabric proto stdout reader thread");
+
+        let stderr_shared = Arc::clone(&shared);
+        let stderr_thread = thread::Builder::new()
+            .name("fabric-proto-ipc-stderr".into())
+            .spawn(move || read_proto_stderr_loop(stderr, stderr_shared))
+            .expect("spawn fabric proto stderr reader thread");
+
+        Self {
+            stdin: Mutex::new(stdin),
+            next_id: AtomicU64::new(1),
+            shared,
+            stdout_thread: Mutex::new(Some(stdout_thread)),
+            stderr_thread: Mutex::new(Some(stderr_thread)),
+        }
+    }
+
+    /// Send a Protobuf request and wait up to `timeout` for its matching [`Response`].
+    ///
+    /// Rejects synchronous re-entrant calls made from inside an event callback.
+    pub fn call(
+        &self,
+        method: &str,
+        payload: RequestPayload,
+        timeout: Duration,
+    ) -> Result<Response, IpcError> {
+        ensure_not_reentrant(method).map_err(|e| IpcError::Disconnected {
+            reason: e.to_string(),
+        })?;
+        let deadline = Instant::now() + timeout;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = &state.disconnected {
+                return Err(IpcError::Disconnected {
+                    reason: reason.clone(),
+                });
+            }
+            state.pending.insert(id, tx);
+        }
+
+        let envelope = Envelope {
+            id,
+            body: Some(EnvelopeBody::Request(Request {
+                payload: Some(payload),
+            })),
+        };
+        let frame = match encode_frame_bytes(&envelope) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.remove_pending(id);
+                return Err(IpcError::Disconnected {
+                    reason: err.to_string(),
+                });
+            }
+        };
+
+        let write_result = {
+            let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+            stdin.write_all(&frame).and_then(|()| stdin.flush())
+        };
+        if let Err(err) = write_result {
+            self.remove_pending(id);
+            return Err(IpcError::Io(err));
+        }
+
+        let remaining = match check_deadline(deadline, method) {
+            Ok(d) => d,
+            Err(_) => {
+                self.remove_pending(id);
+                return Err(IpcError::Timeout {
+                    method: method.to_owned(),
+                    timeout,
+                });
+            }
+        };
+
+        match rx.recv_timeout(remaining) {
+            Ok(result) => {
+                let resp = result?;
+                if resp.ok {
+                    Ok(resp)
+                } else {
+                    Err(IpcError::Remote(match resp.error {
+                        Some(err) => RpcError {
+                            code: err.code,
+                            message: err.message,
+                            detail: if err.detail_json.is_empty() {
+                                None
+                            } else {
+                                serde_json::from_str(&err.detail_json).ok()
+                            },
+                        },
+                        None => RpcError {
+                            code: "unknown_error".to_owned(),
+                            message: "bridge returned ok=false without error message".to_owned(),
+                            detail: None,
+                        },
+                    }))
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.remove_pending(id);
+                Err(IpcError::Timeout {
+                    method: method.to_owned(),
+                    timeout,
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.remove_pending(id);
+                let reason = self.disconnect_reason().unwrap_or_else(|| "eof".to_owned());
+                Err(IpcError::Disconnected { reason })
+            }
+        }
+    }
+
+    /// Wait for the initial `ReadyEvent` from the dedicated slot.
+    pub fn wait_ready(&self, timeout: Duration) -> Result<JsonReadyEvent, IpcError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(ready) = &state.ready {
+                return Ok(ready.clone());
+            }
+            if let Some(reason) = &state.disconnected {
+                return Err(IpcError::Disconnected {
+                    reason: reason.clone(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(IpcError::EventTimeout {
+                    event: "ready".to_owned(),
+                    timeout,
+                });
+            }
+            let (guard, wait_res) = self
+                .shared
+                .notify
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if wait_res.timed_out() {
+                if let Some(ready) = &state.ready {
+                    return Ok(ready.clone());
+                }
+                if let Some(reason) = &state.disconnected {
+                    return Err(IpcError::Disconnected {
+                        reason: reason.clone(),
+                    });
+                }
+                return Err(IpcError::EventTimeout {
+                    event: "ready".to_owned(),
+                    timeout,
+                });
+            }
+        }
+    }
+
+    /// Snapshot the bounded log ring tail.
+    pub fn recent_logs(&self) -> Vec<LogEntry> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.logs.iter().cloned().collect()
+    }
+
+    /// Snapshot retained non-log bridge events.
+    pub fn recent_events(&self) -> Vec<BridgeEvent> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.events.iter().cloned().collect()
+    }
+
+    /// Join background reader threads after the child process exits.
+    pub fn join_readers(&self) {
+        if let Some(handle) = self
+            .stdout_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self
+            .stderr_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    fn remove_pending(&self, id: u64) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.remove(&id);
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.disconnected.clone()
+    }
+}
+
+fn read_proto_stdout_loop(
+    mut stdout: ChildStdout,
+    shared: Arc<ProtoShared>,
+    on_event: Option<EventCallback>,
+) {
+    let disconnect_reason = loop {
+        match read_frame(&mut stdout) {
+            Ok(None) => break "stdout closed (eof)".to_owned(),
+            Ok(Some(envelope)) => handle_proto_envelope(envelope, &shared, on_event.as_ref()),
+            Err(err) => break format!("proto stdout error: {err}"),
+        }
+    };
+
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_disconnected(disconnect_reason);
+    shared.notify.notify_all();
+}
+
+fn handle_proto_envelope(
+    envelope: Envelope,
+    shared: &Arc<ProtoShared>,
+    on_event: Option<&EventCallback>,
+) {
+    match envelope.body {
+        Some(EnvelopeBody::Response(resp)) => {
+            let sender = {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.pending.remove(&envelope.id)
+            };
+            if let Some(tx) = sender {
+                let _ = tx.send(Ok(resp));
+            }
+        }
+        Some(EnvelopeBody::Event(ev)) => {
+            let Some(bridge_event) = event_to_bridge_event(ev) else {
+                return;
+            };
+            {
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                match &bridge_event {
+                    BridgeEvent::Log(log) => state.push_log(LogEntry::Structured(log.clone())),
+                    BridgeEvent::Ready(ready) => {
+                        state.ready = Some(ready.clone());
+                        state.push_event(bridge_event.clone());
+                        shared.notify.notify_all();
+                    }
+                    _ => {
+                        state.push_event(bridge_event.clone());
+                        shared.notify.notify_all();
+                    }
+                }
+            }
+            if let Some(cb) = on_event {
+                let _guard = enter_callback();
+                cb(&bridge_event);
+            }
+        }
+        Some(EnvelopeBody::Request(_)) | None => {}
+    }
+}
+
+fn event_to_bridge_event(event: Event) -> Option<BridgeEvent> {
+    Some(match event.payload? {
+        EventPayload::Ready(r) => BridgeEvent::Ready(JsonReadyEvent {
+            protocol: r.protocol,
+            java_version: r.java_version,
+            loader_version: r.loader_version,
+        }),
+        EventPayload::Log(l) => BridgeEvent::Log(JsonLogEvent {
+            level: l.level,
+            logger: l.logger,
+            message: l.message,
+            stream: l.stream,
+        }),
+        EventPayload::ModLoaded(m) => BridgeEvent::ModLoaded(LoadedModInfo {
+            id: m.id,
+            version: m.version,
+            nested_count: m.nested_count,
+        }),
+        EventPayload::Entrypoint(e) => BridgeEvent::Entrypoint(JsonEntrypointEvent {
+            stage: e.stage,
+            mod_id: e.mod_id,
+            class: e.class_name,
+        }),
+        EventPayload::Fatal(f) => BridgeEvent::Fatal(JsonFatalEvent {
+            message: f.message,
+            stack: f.stack,
+        }),
+        EventPayload::Player(p) => BridgeEvent::Unknown {
+            event: "player".to_owned(),
+            params: serde_json::json!({
+                "kind": p.kind,
+                "uuid": p.uuid,
+                "name": p.name,
+                "dimension": p.dimension,
+            }),
+        },
+        EventPayload::PayloadFrame(pf) => BridgeEvent::Unknown {
+            event: "payload_frame".to_owned(),
+            params: serde_json::json!({
+                "channel": pf.channel,
+                "phase": pf.phase,
+                "connection_id": pf.connection_id,
+                "serverbound": pf.serverbound,
+                "len": pf.data.len(),
+            }),
+        },
+    })
+}
+
+fn read_proto_stderr_loop(stderr: ChildStderr, shared: Arc<ProtoShared>) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.push_log(LogEntry::Stderr(trimmed.to_owned()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
