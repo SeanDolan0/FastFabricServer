@@ -2564,6 +2564,9 @@ impl Game<'_> {
         });
         let finished = Finished(emergency.clone());
         let result = self.run_server_lifecycle(true, Self::run_dedicated_inner);
+        if result.is_err() {
+            horizon_hooks::fabric::stop("server exited");
+        }
         // Everything the stop saves has been saved: the crashing worker may go.
         drop(finished);
         self.emergency_save = None;
@@ -2922,6 +2925,15 @@ impl Game<'_> {
         let hooks_step = startup::step("server.hooks");
         *startup_began = true;
         self.native_server_about_to_start(true);
+        let sidecar_game_dir = std::env::current_dir()?;
+        let sidecar_mods_dir = sidecar_game_dir.join("mods");
+        if let Err(error) = horizon_hooks::fabric::start(
+            &sidecar_mods_dir,
+            &sidecar_game_dir,
+            horizon_core::VANILLA_VERSION,
+        ) {
+            return Err(format!("Failed to start external mod runtime: {error}").into());
+        }
         self.gather_permission_nodes(&props.permission_handler);
         self.native_server_starting(true);
         self.native_lifecycle_open_started();
@@ -4635,6 +4647,7 @@ impl Game<'_> {
             self.native_lifecycle.begin_close();
             self.native_configs_server_stop();
         });
+        horizon_hooks::fabric::stop("server stopping");
         log("INFO", "Stopping server");
         // Each resident region stops on its own game, with none brought home: its players leave, are saved and
         // sent away there, and its part of the level is written (region_saves.rs). The leave, saves and kicks below

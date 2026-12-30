@@ -10,13 +10,14 @@
 //! - `JAVA_HOME`: optional JDK 25 home (`$JAVA_HOME/bin/java`)
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use horizon_hooks::TooLate;
 use horizon_hooks::fabric::{ConfigHandshakeAction, ConfigHandshakeSession, ExternalSidecar};
 
 use crate::handshake::{FabricHandshakeConfig, FabricHandshakeState, HandshakeAction};
 use crate::host::{FabricHost, HostConfig};
+use crate::ipc::BridgeEvent;
 
 const LAUNCHER_JAR: &str = "launcher.jar";
 const BRIDGE_JAR: &str = "bridge.jar";
@@ -153,8 +154,37 @@ impl ExternalSidecar for FabricSidecar {
         config.java_bin = opts.resolve_java_bin();
         config.runtime_cache.runtime_override_dir = opts.runtime_dir;
         config.runtime_cache.download_base_url = opts.download_base_url;
+        config.on_event = Some(Arc::new(|event| match event {
+            BridgeEvent::Log(log) => {
+                eprintln!("[Fabric/{}] [{}] {}", log.level, log.logger, log.message);
+            }
+            BridgeEvent::ModLoaded(mod_info) => {
+                eprintln!(
+                    "[Fabric/mod] loaded {} {} (nested_count={})",
+                    mod_info.id, mod_info.version, mod_info.nested_count
+                );
+            }
+            BridgeEvent::Entrypoint(ep) => {
+                eprintln!(
+                    "[Fabric/entrypoint] {} {} -> {}",
+                    ep.stage, ep.mod_id, ep.class
+                );
+            }
+            BridgeEvent::Fatal(fatal) => {
+                eprintln!("[Fabric/FATAL] {}", fatal.message);
+            }
+            BridgeEvent::Ready(_) | BridgeEvent::Unknown { .. } => {}
+        }));
 
         let host = FabricHost::start(config).map_err(|e| e.to_string())?;
+        let boot = host.boot_result();
+        eprintln!(
+            "[Fabric] booted Minecraft {} with Fabric Loader {} ({} mod(s), {} entrypoint(s))",
+            boot.mc_version,
+            boot.loader_version,
+            boot.mods.len(),
+            boot.entrypoints_invoked.len()
+        );
         let mut slot = self.host.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(mut previous) = slot.replace(host) {
             drop(slot);

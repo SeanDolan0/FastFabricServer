@@ -2881,6 +2881,7 @@ version = "0.1.0"
 dependencies = [
  "horizon-client",
  "horizon-core",
+ "horizon-fabric",
  "horizon-gamecontroller",
  "horizon-guest-stack",
  "horizon-mod-host",
