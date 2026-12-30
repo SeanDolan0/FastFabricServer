@@ -123,7 +123,7 @@ fi
 FACADE_CP="${RUNTIME_CP}:$DFU_JAR:$BRIGADIER_JAR"
 
 mapfile -t BRIDGE_SRCS < <(find "$SCRIPT_DIR/bridge" "$SCRIPT_DIR/facade" -name '*.java' | sort)
-"$JAVAC" --release 25 -encoding UTF-8 -Xlint:all -cp "$FACADE_CP" \
+"$JAVAC" --release 25 -encoding UTF-8 -g -Xlint:all -cp "$FACADE_CP" \
   -d "$OUT_DIR/classes/bridge" "${BRIDGE_SRCS[@]}"
 "$JAR_TOOL" --create --file "$OUT_DIR/bridge.jar" -C "$OUT_DIR/classes/bridge" .
 
