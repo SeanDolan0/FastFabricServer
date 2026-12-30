@@ -36,6 +36,7 @@ public class BuiltInRegistries {
     public static final Registry<Object> POS_RULE_TEST = reg("pos_rule_test");
     public static final Registry<Object> MENU = reg("menu");
     public static final Registry<Object> RECIPE_TYPE = reg("recipe_type");
+    public static final Registry<Object> RECIPE_SERIALIZER = reg("recipe_serializer");
     public static final Registry<Object> ATTRIBUTE = reg("attribute");
     public static final Registry<Object> POSITION_SOURCE_TYPE = reg("position_source_type");
     public static final Registry<Object> COMMAND_ARGUMENT_TYPE = reg("command_argument_type");

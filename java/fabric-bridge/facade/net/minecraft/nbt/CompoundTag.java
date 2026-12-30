@@ -36,6 +36,16 @@ public class CompoundTag implements Tag {
         return tags.keySet();
     }
 
+    public boolean isEmpty() {
+        return tags.isEmpty();
+    }
+
+    public CompoundTag copy() {
+        CompoundTag out = new CompoundTag();
+        out.tags.putAll(this.tags);
+        return out;
+    }
+
     public boolean contains(String key) {
         return tags.containsKey(key);
     }

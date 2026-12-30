@@ -8,6 +8,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntFunction;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.VarInt;
 
 /**
@@ -40,6 +41,28 @@ public interface ByteBufCodecs {
             byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
             VarInt.write(buf, bytes.length);
             buf.writeBytes(bytes);
+        }
+    };
+
+    StreamCodec<ByteBuf, CompoundTag> COMPOUND_TAG = new StreamCodec<>() {
+        @Override
+        public CompoundTag decode(ByteBuf buf) {
+            return new CompoundTag();
+        }
+
+        @Override
+        public void encode(ByteBuf buf, CompoundTag value) {}
+    };
+
+    StreamCodec<ByteBuf, Integer> VAR_INT = new StreamCodec<>() {
+        @Override
+        public Integer decode(ByteBuf buf) {
+            return VarInt.read(buf);
+        }
+
+        @Override
+        public void encode(ByteBuf buf, Integer value) {
+            VarInt.write(buf, value);
         }
     };
 
@@ -118,6 +141,35 @@ public interface ByteBufCodecs {
     static <B extends ByteBuf, V, C extends Collection<V>> StreamCodec.CodecOperation<B, V, C> collection(
             IntFunction<C> factory) {
         return collection(factory, Integer.MAX_VALUE);
+    }
+
+    static <B extends ByteBuf, V, C extends Collection<V>> StreamCodec<B, C> collection(
+            IntFunction<C> factory, StreamCodec<? super B, V> elementCodec, int maxSize) {
+        return new StreamCodec<>() {
+            @Override
+            public C decode(B buf) {
+                int size = VarInt.read(buf);
+                if (size < 0 || size > maxSize) {
+                    throw new IllegalArgumentException("Collection size out of bounds: " + size + " > " + maxSize);
+                }
+                C result = factory.apply(size);
+                for (int i = 0; i < size; i++) {
+                    result.add(elementCodec.decode(buf));
+                }
+                return result;
+            }
+
+            @Override
+            public void encode(B buf, C value) {
+                if (value.size() > maxSize) {
+                    throw new IllegalArgumentException("Collection size out of bounds: " + value.size() + " > " + maxSize);
+                }
+                VarInt.write(buf, value.size());
+                for (V item : value) {
+                    elementCodec.encode(buf, item);
+                }
+            }
+        };
     }
 
     static <B extends ByteBuf, V, C extends Collection<V>> StreamCodec<B, C> collection(
