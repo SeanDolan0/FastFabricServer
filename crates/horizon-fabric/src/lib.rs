@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch_ring;
 pub mod cache;
 pub mod circuit_breaker;
 pub mod handshake;
