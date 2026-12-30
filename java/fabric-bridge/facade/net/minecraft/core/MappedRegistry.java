@@ -12,20 +12,26 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.stream.Stream;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagKey;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.core.MappedRegistry}.
  *
  * <p>Field names/types match {@code MappedRegistryMixin} and {@code MappedRegistryAccessor}.
+ * Anonymous inner class order is kept aligned with {@code MappedRegistry$2},
+ * {@code MappedRegistry$3}, and {@code MappedRegistry$TagSet$2} targeted by
+ * {@code fabric-tag-api-v1}.
  */
-public class MappedRegistry<T> implements WritableRegistry<T> {
+public class MappedRegistry<T> implements WritableRegistry<T>, HolderOwner<T> {
     private final ResourceKey<? extends Registry<T>> key;
     private final ObjectList<Holder.Reference<T>> byId = new ObjectArrayList<>();
     private final Reference2IntMap<T> toId = new Reference2IntOpenHashMap<>();
@@ -34,6 +40,8 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
     private final Map<T, Holder.Reference<T>> byValue = new IdentityHashMap<>();
     private final Map<ResourceKey<T>, RegistrationInfo> registrationInfos = new IdentityHashMap<>();
     private final Lifecycle registryLifecycle;
+    private TagSet<T> allTags = TagSet.unbound();
+    private final Map<TagKey<T>, HolderSet.Named<T>> frozenTags = new LinkedHashMap<>();
     boolean frozen;
 
     public MappedRegistry(ResourceKey<? extends Registry<T>> key) {
@@ -196,6 +204,115 @@ public class MappedRegistry<T> implements WritableRegistry<T> {
     @Override
     public Stream<Holder.Reference<T>> listElements() {
         return byId.stream();
+    }
+
+    @Override
+    public Stream<ResourceKey<T>> listElementIds() {
+        return byKey.keySet().stream();
+    }
+
+    @Override
+    public Optional<HolderSet.Named<T>> get(TagKey<T> tagKey) {
+        return allTags.get(tagKey);
+    }
+
+    protected HolderSet.Named<T> createTag(TagKey<T> tagKey) {
+        return HolderSet.emptyNamed(this, tagKey);
+    }
+
+    protected void refreshTagsInHolders() {}
+
+    @Override
+    public void bindTags(Map<TagKey<T>, List<Holder<T>>> tags) {
+        Map<TagKey<T>, HolderSet.Named<T>> map = new LinkedHashMap<>();
+        tags.forEach((tagKey, holders) -> {
+            HolderSet.Named<T> named = frozenTags.computeIfAbsent(tagKey, this::createTag);
+            named.bind(holders);
+            map.put(tagKey, named);
+        });
+        this.allTags = TagSet.fromMap(map);
+        refreshTagsInHolders();
+    }
+
+    /** Dummy anonymous class slot 1 so subsequent anonymous classes match MappedRegistry$2 and $3. */
+    @SuppressWarnings("unused")
+    private final Object slot1Placeholder = new Object() {};
+
+    /** Anonymous class slot 2 (MappedRegistry$2): targeted by MappedRegistry2Mixin. */
+    public HolderLookup.RegistryLookup<T> asLookup() {
+        MappedRegistry<T> self = this;
+        return new HolderLookup.RegistryLookup.Delegate<>() {
+            @Override
+            public HolderLookup.RegistryLookup<T> parent() {
+                return self;
+            }
+        };
+    }
+
+    /** Anonymous class slot 3 (MappedRegistry$3): targeted by MappedRegistry3Mixin. */
+    public PendingTags<T> prepareTagReload(Map<TagKey<T>, List<Holder<T>>> tags) {
+        return new PendingTags<>() {
+            public void apply() {
+                bindTags(tags);
+                refreshTagsInHolders();
+            }
+        };
+    }
+
+    public interface TagSet<T> {
+        static <T> TagSet<T> unbound() {
+            return new TagSet<>() {
+                @Override
+                public boolean isBound() {
+                    return false;
+                }
+
+                @Override
+                public Optional<HolderSet.Named<T>> get(TagKey<T> tagKey) {
+                    return Optional.empty();
+                }
+
+                @Override
+                public void forEach(BiConsumer<? super TagKey<T>, ? super HolderSet.Named<T>> consumer) {}
+
+                @Override
+                public Stream<HolderSet.Named<T>> getTags() {
+                    return Stream.empty();
+                }
+            };
+        }
+
+        static <T> TagSet<T> fromMap(Map<TagKey<T>, HolderSet.Named<T>> tags) {
+            return new TagSet<>() {
+                @Override
+                public boolean isBound() {
+                    return true;
+                }
+
+                @Override
+                public Optional<HolderSet.Named<T>> get(TagKey<T> tagKey) {
+                    return Optional.ofNullable(tags.get(tagKey));
+                }
+
+                @Override
+                public void forEach(BiConsumer<? super TagKey<T>, ? super HolderSet.Named<T>> consumer) {
+                    tags.forEach(consumer);
+                }
+
+                @Override
+                public Stream<HolderSet.Named<T>> getTags() {
+                    return tags.values().stream();
+                }
+            };
+        }
+
+        boolean isBound();
+
+        Optional<HolderSet.Named<T>> get(TagKey<T> tagKey);
+
+        void forEach(BiConsumer<? super TagKey<T>, ? super HolderSet.Named<T>> consumer);
+
+        Stream<HolderSet.Named<T>> getTags();
     }
 
     @Override

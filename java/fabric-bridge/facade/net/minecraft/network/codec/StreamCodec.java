@@ -81,6 +81,23 @@ public interface StreamCodec<B, V> extends StreamDecoder<B, V>, StreamEncoder<B,
         };
     }
 
+    static <B, C, T1> StreamCodec<B, C> composite(
+            StreamCodec<? super B, T1> codec1,
+            Function<C, T1> getter1,
+            Function<T1, C> factory) {
+        return new StreamCodec<>() {
+            @Override
+            public C decode(B buf) {
+                return factory.apply(codec1.decode(buf));
+            }
+
+            @Override
+            public void encode(B buf, C value) {
+                codec1.encode(buf, getter1.apply(value));
+            }
+        };
+    }
+
     static <B, C, T1, T2> StreamCodec<B, C> composite(
             StreamCodec<? super B, T1> codec1,
             Function<C, T1> getter1,

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.server.packs.resources;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import net.minecraft.server.packs.PackResources;
 
 /**
@@ -39,6 +42,10 @@ public class Resource {
 
     public InputStream open() throws IOException {
         return streamSupplier.get();
+    }
+
+    public BufferedReader openAsReader() throws IOException {
+        return new BufferedReader(new InputStreamReader(open(), StandardCharsets.UTF_8));
     }
 
     public ResourceMetadata metadata() throws IOException {

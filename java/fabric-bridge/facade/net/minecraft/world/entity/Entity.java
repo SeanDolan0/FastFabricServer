@@ -6,6 +6,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Util;
 import net.minecraft.util.debug.DebugValueSource;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.entity.EntityAccess;
 import net.minecraft.world.phys.Vec3;
@@ -53,6 +54,10 @@ public class Entity implements EntityAccess, DebugValueSource {
 
     public BlockPos blockPosition() {
         return BlockPos.containing(position());
+    }
+
+    public ItemStack getPickResult() {
+        return ItemStack.EMPTY;
     }
 
     @Override

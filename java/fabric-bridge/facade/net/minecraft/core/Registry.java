@@ -10,6 +10,7 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagKey;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.core.Registry}.
@@ -17,7 +18,7 @@ import net.minecraft.resources.ResourceKey;
  * <p>{@code fabric-registry-sync-v0}'s classtweaker injects {@code FabricRegistry} onto this
  * interface at load time inside KnotClassLoader.
  */
-public interface Registry<T> extends IdMap<T>, Keyable {
+public interface Registry<T> extends IdMap<T>, Keyable, HolderLookup.RegistryLookup<T> {
     ResourceKey<? extends Registry<T>> key();
 
     Identifier getKey(T value);
@@ -71,6 +72,11 @@ public interface Registry<T> extends IdMap<T>, Keyable {
     Stream<Holder.Reference<T>> listElements();
 
     @Override
+    default Stream<ResourceKey<T>> listElementIds() {
+        return registryKeySet().stream();
+    }
+
+    @Override
     default <U> Stream<U> keys(DynamicOps<U> ops) {
         return keySet().stream().map(id -> ops.createString(id.toString()));
     }
@@ -91,5 +97,7 @@ public interface Registry<T> extends IdMap<T>, Keyable {
         throw new UnsupportedOperationException("Registry is not writable: " + registry.key());
     }
 
-    interface PendingTags<T> {}
+    interface PendingTags<T> {
+        default void apply() {}
+    }
 }

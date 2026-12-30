@@ -8,22 +8,26 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.MenuProvider;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.server.level.ServerPlayer}.
  */
-public class ServerPlayer {
+public class ServerPlayer extends Player {
     public ServerGamePacketListenerImpl connection;
     private final MinecraftServer server;
-    private final ServerLevel level;
     private final UUID uuid;
     private final String name;
+    private int containerCounter;
 
     public ServerPlayer(MinecraftServer server, ServerLevel level, UUID uuid, String name) {
+        super(level);
         this.server = Objects.requireNonNull(server, "server");
-        this.level = level;
         this.uuid = Objects.requireNonNull(uuid, "uuid");
         this.name = Objects.requireNonNull(name, "name");
     }
@@ -32,10 +36,12 @@ public class ServerPlayer {
         return server;
     }
 
+    @Override
     public ServerLevel level() {
-        return level;
+        return (ServerLevel) super.level();
     }
 
+    @Override
     public UUID getUUID() {
         return uuid;
     }
@@ -49,17 +55,26 @@ public class ServerPlayer {
     }
 
     public CommandSourceStack createCommandSourceStack() {
-        return new CommandSourceStack(server, level, this, getDisplayName());
+        return new CommandSourceStack(server, level(), this, getDisplayName());
     }
 
     public void closeContainer() {}
+
+    public ItemStack getItemInHand(InteractionHand hand) {
+        return ItemStack.EMPTY;
+    }
+
+    public GameType calculateGameModeForNewPlayer(GameType gameType) {
+        return gameType == null ? GameType.SURVIVAL : gameType;
+    }
 
     public OptionalInt openMenu(MenuProvider provider) {
         if (provider == null) {
             return OptionalInt.empty();
         }
         closeContainer();
-        AbstractContainerMenu menu = provider.createMenu(1, null, null);
+        int nextId = (containerCounter = containerCounter % 100 + 1);
+        AbstractContainerMenu menu = provider.createMenu(nextId, null, this);
         if (menu == null) {
             return OptionalInt.empty();
         }
