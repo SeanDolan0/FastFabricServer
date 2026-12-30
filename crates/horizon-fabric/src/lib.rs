@@ -21,7 +21,10 @@ pub mod wire;
 pub use cache::{
     CacheConfig, CacheError, RUNTIME_CACHE_REL, ensure_runtime, runtime_cache_dir, sha256_file,
 };
-pub use host::{FabricHost, HostConfig, HostError, LaunchCommand, build_launch_args};
+pub use host::{
+    FabricHost, HostConfig, HostError, IpcTransport, LaunchCommand, build_launch_args,
+    handshake_config_from_registry_responses,
+};
 pub use ipc::{
     BootParams, BootResult, BridgeEvent, CallTestHookParams, CallTestHookResult,
     DEFAULT_LOG_RING_CAPACITY, ERR_BOOT_FAILED, ERR_HOOK_FAILED, ERR_INVALID_REQUEST,
