@@ -2,6 +2,7 @@
 package net.minecraft.network.chat;
 
 import java.util.Objects;
+import net.minecraft.ChatFormatting;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.network.chat.MutableComponent}.
@@ -24,6 +25,18 @@ public final class MutableComponent implements Component {
         if (component != null) {
             text.append(component.getString());
         }
+        return this;
+    }
+
+    public MutableComponent withColor(TextColor color) {
+        return this;
+    }
+
+    public MutableComponent withStyle(ChatFormatting formatting) {
+        return this;
+    }
+
+    public MutableComponent withStyle(ChatFormatting... formattings) {
         return this;
     }
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.resources;
 
+import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
 import io.netty.buffer.ByteBuf;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
@@ -14,6 +16,8 @@ public final class Identifier implements Comparable<Identifier> {
     public static final char NAMESPACE_SEPARATOR = ':';
     public static final String DEFAULT_NAMESPACE = "minecraft";
     public static final String REALMS_NAMESPACE = "realms";
+    public static final Codec<Identifier> CODEC =
+            Codec.STRING.comapFlatMap(Identifier::read, Identifier::toString).stable();
     public static final StreamCodec<ByteBuf, Identifier> STREAM_CODEC = new StreamCodec<>() {
         @Override
         public Identifier decode(ByteBuf buf) {
@@ -66,6 +70,13 @@ public final class Identifier implements Comparable<Identifier> {
             return null;
         }
         return tryBySeparator(input, NAMESPACE_SEPARATOR);
+    }
+
+    public static DataResult<Identifier> read(String input) {
+        Identifier parsed = tryParse(input);
+        return parsed != null
+                ? DataResult.success(parsed)
+                : DataResult.error(() -> "Invalid identifier: " + input);
     }
 
     public static Identifier tryBuild(String namespace, String path) {

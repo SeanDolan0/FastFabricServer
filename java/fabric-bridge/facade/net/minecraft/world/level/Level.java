@@ -3,6 +3,7 @@ package net.minecraft.world.level;
 
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.world.level.Level}.
@@ -26,5 +27,9 @@ public abstract class Level {
 
     public boolean isClientSide() {
         return clientSide;
+    }
+
+    public MinecraftServer getServer() {
+        return null;
     }
 }

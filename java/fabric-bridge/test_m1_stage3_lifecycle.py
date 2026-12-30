@@ -62,7 +62,7 @@ public final class LifecycleTestMod implements DedicatedServerModInitializer {
         checkOwner("Entity", Entity.class.getClassLoader(), self);
 
         // Verify classtweaker transitive-inject-interface applied to Entity.
-        Entity entity = new Entity();
+        Entity entity = new Entity(null, null);
         if (!(entity instanceof EntityLoadData)) {
             throw new AssertionError("Entity missing injected EntityLoadData interface");
         }

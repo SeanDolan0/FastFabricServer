@@ -10,6 +10,10 @@ public interface Component extends Message {
     @Override
     String getString();
 
+    default MutableComponent copy() {
+        return new MutableComponent(getString());
+    }
+
     static MutableComponent empty() {
         return new MutableComponent("");
     }

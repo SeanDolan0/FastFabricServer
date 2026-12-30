@@ -9,7 +9,9 @@ import net.minecraft.world.item.ItemStack;
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.world.entity.LivingEntity}.
  */
 public class LivingEntity extends Entity {
-    public LivingEntity() {}
+    public LivingEntity() {
+        super(null, null);
+    }
 
     private Map<EquipmentSlot, ItemStack> collectEquipmentChanges() {
         Map<EquipmentSlot, ItemStack> map = new EnumMap<>(EquipmentSlot.class);
