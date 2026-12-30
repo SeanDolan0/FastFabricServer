@@ -1,11 +1,14 @@
 package org.fastfabric.bridge.launcher;
 
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 import net.fabricmc.loader.api.metadata.ModEnvironment;
 import net.fabricmc.loader.impl.game.GameProvider;
 import net.fabricmc.loader.impl.game.patch.GameTransformer;
@@ -23,6 +26,7 @@ import net.fabricmc.loader.impl.util.Arguments;
 public final class HorizonGameProvider implements GameProvider {
     static final String PROP_BRIDGE_JAR = "horizon.fabric.bridgeJar";
     static final String PROP_BRIDGE_DIR = "horizon.fabric.bridgeDir";
+    static final String PROP_KNOT_LIBS = "horizon.fabric.knotLibs";
     static final String PROP_MC_VERSION = "horizon.minecraft.version";
     static final String PROP_GAME_DIR = "horizon.game.dir";
     static final String DEFAULT_MC_VERSION = "26.4.1";
@@ -79,8 +83,14 @@ public final class HorizonGameProvider implements GameProvider {
         return false;
     }
 
+    private static final Set<BuiltinTransform> GAME_CLASS_TRANSFORMS = Set.of(BuiltinTransform.CLASS_TWEAKS);
+
     @Override
     public Set<BuiltinTransform> getBuiltinTransforms(String className) {
+        if (className != null
+                && (className.startsWith("net.minecraft.") || className.startsWith("com.mojang."))) {
+            return GAME_CLASS_TRANSFORMS;
+        }
         return Set.of();
     }
 
@@ -134,6 +144,9 @@ public final class HorizonGameProvider implements GameProvider {
             throw new IllegalStateException("bridge.jar was not located before unlockClassPath()");
         }
         launcher.addToClassPath(bridgeJar);
+        for (Path lib : resolveKnotLibs()) {
+            launcher.addToClassPath(lib);
+        }
     }
 
     @Override
@@ -185,5 +198,23 @@ public final class HorizonGameProvider implements GameProvider {
             return p;
         }
         return null;
+    }
+
+    static List<Path> resolveKnotLibs() {
+        String raw = System.getProperty(PROP_KNOT_LIBS);
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<Path> libs = new ArrayList<>();
+        for (String entry : raw.split(Pattern.quote(File.pathSeparator))) {
+            if (entry.isBlank()) {
+                continue;
+            }
+            Path p = Path.of(entry.trim()).toAbsolutePath().normalize();
+            if (Files.isRegularFile(p)) {
+                libs.add(p);
+            }
+        }
+        return libs;
     }
 }

@@ -40,7 +40,15 @@ def find_java() -> str:
 
 
 class BridgeSession:
-    def __init__(self, java_bin: str, cp_jars: list[Path], bridge_jar: Path, mods_dir: Path, game_dir: Path):
+    def __init__(
+        self,
+        java_bin: str,
+        cp_jars: list[Path],
+        bridge_jar: Path,
+        mods_dir: Path,
+        game_dir: Path,
+        extra_jvm_args: list[str] | None = None,
+    ):
         for p in cp_jars:
             assert p.resolve() != bridge_jar.resolve(), f"bridge.jar MUST NOT be on -cp: {bridge_jar}"
         cp = os.pathsep.join(str(p) for p in cp_jars)
@@ -57,6 +65,7 @@ class BridgeSession:
             "-Dhorizon.minecraft.version=26.4.1",
             "-Dhorizon.java.version=25",
             f"-Dhorizon.game.dir={game_dir}",
+            *(extra_jvm_args or []),
             "-cp",
             cp,
             "org.fastfabric.bridge.launcher.LoaderMain",
