@@ -45,6 +45,10 @@ pub struct FabricSidecarOptions {
     pub java_bin: Option<PathBuf>,
     /// IPC transport selection (`FFS_FABRIC_IPC=proto|json`, defaults to `Json`).
     pub ipc_transport: IpcTransport,
+    /// Optional extra parent-classpath JARs (`FFS_FABRIC_EXTRA_CP`, path-separator list).
+    pub extra_classpath: Vec<PathBuf>,
+    /// Optional Knot-unlocked library JARs (`FFS_FABRIC_KNOT_LIBS`, path-separator list).
+    pub knot_libs: Vec<PathBuf>,
 }
 
 impl FabricSidecarOptions {
@@ -59,6 +63,22 @@ impl FabricSidecarOptions {
                 p
             });
         let ipc_env = std::env::var("FFS_FABRIC_IPC").ok();
+        let extra_classpath = std::env::var_os("FFS_FABRIC_EXTRA_CP")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let knot_libs = std::env::var_os("FFS_FABRIC_KNOT_LIBS")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             bridge_dir: std::env::var_os("FFS_JAVA_BRIDGE_DIR")
                 .filter(|v| !v.is_empty())
@@ -71,6 +91,8 @@ impl FabricSidecarOptions {
                 .filter(|v| !v.is_empty()),
             java_bin,
             ipc_transport: parse_ipc_transport(ipc_env.as_deref()),
+            extra_classpath,
+            knot_libs,
         }
     }
 
@@ -169,6 +191,8 @@ impl ExternalSidecar for FabricSidecar {
         config.runtime_cache.runtime_override_dir = opts.runtime_dir;
         config.runtime_cache.download_base_url = opts.download_base_url;
         config.ipc_transport = opts.ipc_transport;
+        config.extra_classpath = opts.extra_classpath;
+        config.knot_libs = opts.knot_libs;
         config.on_event = Some(Arc::new(|event| match event {
             BridgeEvent::Log(log) => {
                 eprintln!("[Fabric/{}] [{}] {}", log.level, log.logger, log.message);
@@ -380,6 +404,8 @@ mod tests {
             download_base_url: None,
             java_bin: None,
             ipc_transport: IpcTransport::Json,
+            extra_classpath: Vec::new(),
+            knot_libs: Vec::new(),
         });
         sidecar.start(&dir, &dir, "26.4.1").unwrap();
         assert!(!sidecar.is_running());
