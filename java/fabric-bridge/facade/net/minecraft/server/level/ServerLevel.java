@@ -39,6 +39,10 @@ public class ServerLevel extends Level implements Closeable {
         return List.of();
     }
 
+    public boolean addFreshEntity(Entity entity) {
+        return true;
+    }
+
     @Override
     public void close() {}
 

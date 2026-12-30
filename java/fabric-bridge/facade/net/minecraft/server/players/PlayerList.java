@@ -14,6 +14,7 @@ import net.minecraft.network.protocol.game.ClientboundUpdateRecipesPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Abilities;
 
 /**
@@ -53,4 +54,11 @@ public class PlayerList {
     public void reloadResources() {
         new ClientboundUpdateTagsPacket(Map.of());
     }
+
+    public ServerPlayer respawn(
+            ServerPlayer player, boolean keepEverything, Entity.RemovalReason reason) {
+        return player;
+    }
+
+    public void remove(ServerPlayer player) {}
 }

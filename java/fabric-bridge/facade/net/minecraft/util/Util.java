@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.util;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -12,4 +13,8 @@ public class Util {
     private Util() {}
 
     public static void startTimerHackThread() {}
+
+    public static <T> T getRandom(List<T> list, RandomSource random) {
+        return list.isEmpty() ? null : list.get(random == null ? 0 : random.nextInt(list.size()));
+    }
 }

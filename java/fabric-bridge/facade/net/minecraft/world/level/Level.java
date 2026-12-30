@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 package net.minecraft.world.level;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.world.level.Level}.
  */
-public abstract class Level implements LevelReader {
+public abstract class Level implements LevelReader, LevelAccessor, CollisionGetter {
     private final ResourceKey<Level> dimension;
     private final boolean clientSide;
 
@@ -48,5 +52,15 @@ public abstract class Level implements LevelReader {
     @Override
     public int getMinY() {
         return -64;
+    }
+
+    public void broadcastEntityEvent(Entity entity, byte event) {}
+
+    public BlockState getBlockState(BlockPos pos) {
+        return new BlockState(new Block());
+    }
+
+    public boolean setBlockAndUpdate(BlockPos pos, BlockState state) {
+        return true;
     }
 }

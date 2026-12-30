@@ -7,11 +7,13 @@ import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.Util;
 import net.minecraft.util.debug.DebugValueSource;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.entity.EntityAccess;
+import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
 
 /**
@@ -66,6 +68,30 @@ public class Entity implements EntityAccess, DebugValueSource {
     protected void spawnSprintParticle() {
         BlockPos pos = blockPosition();
         new BlockParticleOption(null, new BlockState(new Block()));
+    }
+
+    public Entity teleport(TeleportTransition transition) {
+        if (transition == null || !(level instanceof ServerLevel sl)) {
+            return this;
+        }
+        return teleportCrossDimension(sl, transition.newLevel(), transition);
+    }
+
+    protected Entity teleportCrossDimension(
+            ServerLevel from, ServerLevel to, TeleportTransition transition) {
+        return this;
+    }
+
+    public boolean killedEntity(ServerLevel level, LivingEntity victim, DamageSource source) {
+        return true;
+    }
+
+    public enum RemovalReason {
+        KILLED,
+        DISCARDED,
+        UNLOADED_TO_CHUNK,
+        UNLOADED_WITH_PLAYER,
+        CHANGED_DIMENSION
     }
 
     @Override
