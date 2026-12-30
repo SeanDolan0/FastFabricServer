@@ -13,18 +13,29 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Thread-safe line-delimited UTF-8 JSON writer bound directly to the process's
- * original stdout file descriptor so redirected mod output cannot corrupt IPC.
+ * Thread-safe IPC writer bound directly to the process's original stdout file descriptor so
+ * redirected mod output cannot corrupt IPC frames. Supports both line-delimited UTF-8 JSON
+ * (default) and 4-byte big-endian length-prefixed Protobuf ({@code -Dhorizon.fabric.ipc=proto}).
  */
 final class ProtocolOut implements Closeable {
     private final Object lock = new Object();
     private final BufferedOutputStream rawOut;
     private final PrintStream fallbackErr;
+    private final boolean protoMode;
     private boolean closed;
 
     ProtocolOut(FileDescriptor stdoutFd, PrintStream fallbackErr) {
+        this(stdoutFd, fallbackErr, false);
+    }
+
+    ProtocolOut(FileDescriptor stdoutFd, PrintStream fallbackErr, boolean protoMode) {
         this.rawOut = new BufferedOutputStream(new FileOutputStream(stdoutFd));
         this.fallbackErr = fallbackErr;
+        this.protoMode = protoMode;
+    }
+
+    boolean isProtoMode() {
+        return protoMode;
     }
 
     void writeRawJsonLine(String jsonLine) {
@@ -40,6 +51,35 @@ final class ProtocolOut implements Closeable {
                 fallbackErr.println("[fabric-bridge] failed to write IPC frame: " + e.getMessage());
             }
         }
+    }
+
+    void writeEnvelope(ProtoIpc.Envelope envelope) {
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            try {
+                ProtoIpc.writeFrame(rawOut, envelope);
+            } catch (IOException e) {
+                fallbackErr.println("[fabric-bridge] failed to write proto IPC frame: " + e.getMessage());
+            }
+        }
+    }
+
+    void sendProtoEvent(ProtoIpc.Event.Payload payload) {
+        writeEnvelope(new ProtoIpc.Envelope(0L, new ProtoIpc.Event(payload)));
+    }
+
+    void sendProtoOk(long id, ProtoIpc.Response.Payload payload) {
+        writeEnvelope(new ProtoIpc.Envelope(id, new ProtoIpc.Response(true, null, payload)));
+    }
+
+    void sendProtoError(long id, String code, String message, String detailJson) {
+        ProtoIpc.ErrorInfo err = new ProtoIpc.ErrorInfo(
+                code == null ? "" : code,
+                message == null ? "" : message,
+                detailJson == null ? "" : detailJson);
+        writeEnvelope(new ProtoIpc.Envelope(id, new ProtoIpc.Response(false, err, null)));
     }
 
     void sendEvent(String event, Map<String, Object> params) {
@@ -75,6 +115,14 @@ final class ProtocolOut implements Closeable {
     }
 
     void log(String level, String logger, String message, String stream) {
+        if (protoMode) {
+            sendProtoEvent(new ProtoIpc.LogEvent(
+                    level == null ? "" : level,
+                    logger == null ? "" : logger,
+                    message == null ? "" : message,
+                    stream == null ? "" : stream));
+            return;
+        }
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("level", level);
         params.put("logger", logger);
