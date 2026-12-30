@@ -13,6 +13,9 @@ import net.minecraft.resources.ResourceKey;
 
 /**
  * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.core.Registry}.
+ *
+ * <p>{@code fabric-registry-sync-v0}'s classtweaker injects {@code FabricRegistry} onto this
+ * interface at load time inside KnotClassLoader.
  */
 public interface Registry<T> extends IdMap<T>, Keyable {
     ResourceKey<? extends Registry<T>> key();
@@ -24,6 +27,14 @@ public interface Registry<T> extends IdMap<T>, Keyable {
     T getValue(ResourceKey<T> key);
 
     T getValue(Identifier id);
+
+    Optional<Holder.Reference<T>> get(Identifier id);
+
+    Optional<Holder.Reference<T>> get(ResourceKey<T> key);
+
+    Holder.Reference<T> getOrCreateHolderOrThrow(ResourceKey<T> key);
+
+    Optional<RegistrationInfo> registrationInfo(ResourceKey<T> key);
 
     default Optional<T> getOptional(Identifier id) {
         return Optional.ofNullable(getValue(id));
@@ -70,10 +81,10 @@ public interface Registry<T> extends IdMap<T>, Keyable {
         return register(registry, ResourceKey.create(registry.key(), id), value);
     }
 
-    @SuppressWarnings("unchecked")
     static <V, T extends V> T register(Registry<V> registry, ResourceKey<V> key, T value) {
-        if (registry instanceof MappedRegistry<V> mapped) {
-            return (T) mapped.register(key, value);
+        if (registry instanceof WritableRegistry<V> writable) {
+            writable.register(key, value, RegistrationInfo.BUILT_IN);
+            return value;
         }
         throw new UnsupportedOperationException("Registry is not writable: " + registry.key());
     }
