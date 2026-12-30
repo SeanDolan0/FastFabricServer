@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+package net.minecraft.server.level;
+
+import java.util.Objects;
+import java.util.UUID;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+
+/**
+ * Clean-room façade for Minecraft 26.4.1 {@code net.minecraft.server.level.ServerPlayer}.
+ */
+public class ServerPlayer {
+    private final MinecraftServer server;
+    private final ServerLevel level;
+    private final UUID uuid;
+    private final String name;
+
+    public ServerPlayer(MinecraftServer server, ServerLevel level, UUID uuid, String name) {
+        this.server = Objects.requireNonNull(server, "server");
+        this.level = level;
+        this.uuid = Objects.requireNonNull(uuid, "uuid");
+        this.name = Objects.requireNonNull(name, "name");
+    }
+
+    public MinecraftServer server() {
+        return server;
+    }
+
+    public ServerLevel level() {
+        return level;
+    }
+
+    public UUID getUUID() {
+        return uuid;
+    }
+
+    public Component getDisplayName() {
+        return Component.literal(name);
+    }
+
+    public String getScoreboardName() {
+        return name;
+    }
+}
